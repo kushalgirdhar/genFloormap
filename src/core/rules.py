@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from models import (
+from src.core.models import (
     WALKABLE_RELATIONSHIPS,
     OpeningsConfig,
     PlotSide,

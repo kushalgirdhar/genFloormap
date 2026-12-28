@@ -11,7 +11,7 @@ from shapely.geometry import box
 from shapely.ops import unary_union
 
 if TYPE_CHECKING:
-    from rules import ArchitecturalRulesEngine
+    from src.core.rules import ArchitecturalRulesEngine
 
 
 # ==============================================================================

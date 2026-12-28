@@ -17,20 +17,27 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### Files in This Folder (7 Working Files)
+### Files in This Project
 - `genFloormap.py` — CLI entry point
 - `ui.py` — Standalone CAD Studio Web UI (`http://127.0.0.1:8050`)
-- `models.py` — units, Pydantic schemas, validation gates
-- `rules.py` — config loader, zoning, relationship rules, input parser
-- `solver.py` — topology builder, CP-SAT solver, void shaping
-- `cad_render.py` — walls/openings geometry, CAD symbols, SVG/PNG/PDF/DXF exporter
-- `default_rules.json` — architectural rules, aliases, solver weights, & styles
+- `src/core/models.py` — units, Pydantic schemas, validation gates
+- `src/core/rules.py` — config loader, zoning, relationship rules, input parser
+- `src/core/solver.py` — topology builder, CP-SAT solver, void shaping
+- `src/core/cad_render.py` — walls/openings geometry, CAD symbols, SVG/PNG/PDF/DXF exporter
+- `src/core/default_rules.json` — architectural rules, aliases, solver weights, & styles
+- `src/sketch/` — handwritten sketch perception, hybrid OCR (`PaddleOCR` + `TrOCR`), and extraction package
+- `tests/` — automated unit & integration tests
 
 ### Web Studio UI (`ui.py`)
 ```bash
-.venv/bin/python genFloormap/ui.py --port 8050
+.venv/bin/python ui.py --port 8050
 ```
 Open `http://127.0.0.1:8050` in your browser.
+
+### Running Tests
+```bash
+./myenv/bin/python -m unittest discover -s tests -v
+```
 
 ---
 
@@ -118,10 +125,12 @@ On invalid input or infeasible layout (exit code `1`), prints structured JSON wi
 }
 ```
 <!-- Final Structure in genFloormap/
-genFloormap.py — CLI entrypoint (cli.py) with local directory import guard
+genFloormap.py — CLI entrypoint
 ui.py — standalone CAD Studio web UI
-models.py — units + schema + validation
-rules.py — catalog + zoning + relationships + engine + input_parser
-solver.py — topology + shaping + solver
-cad_render.py — geometry + symbols + renderer_svg + renderer_dxf + exporter
-default_rules.json — full rules, aliases, solver weights, & style config -->
+src/core/models.py — units + schema + validation
+src/core/rules.py — catalog + zoning + relationships + engine + input_parser
+src/core/solver.py — topology + shaping + solver
+src/core/cad_render.py — geometry + symbols + renderer_svg + renderer_dxf + exporter
+src/core/default_rules.json — full rules, aliases, solver weights, & style config
+src/sketch/ — sketch extraction & hybrid OCR package
+tests/ — automated unittest suite -->

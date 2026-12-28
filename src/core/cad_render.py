@@ -12,7 +12,7 @@ import ezdxf
 from shapely.geometry import Point, box
 from shapely.ops import unary_union
 
-from models import (
+from src.core.models import (
     DoorOpening,
     GeometryModel,
     PlotSide,
@@ -35,8 +35,8 @@ from models import (
     validate_geometry_gate,
     validate_layout_gate,
 )
-from rules import ArchitecturalRulesEngine
-from solver import LayoutSolver, TopologyBuilder, TopologyPlan
+from src.core.rules import ArchitecturalRulesEngine
+from src.core.solver import LayoutSolver, TopologyBuilder, TopologyPlan
 
 
 def select_main_gate_span_units(

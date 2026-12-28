@@ -15,10 +15,10 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
-from cad_render import FloorPlanPipeline
-from models import ValidationGateError, format_imperial, units_to_inches, units_to_sqft
-from rules import ArchitecturalRulesEngine, RoomCatalog, build_spec_from_prompt
-from solver import SolverError
+from src.core.cad_render import FloorPlanPipeline
+from src.core.models import ValidationGateError, format_imperial, units_to_inches, units_to_sqft
+from src.core.rules import ArchitecturalRulesEngine, RoomCatalog, build_spec_from_prompt
+from src.core.solver import SolverError
 
 
 _SINGLE_DIM = (

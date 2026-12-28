@@ -10,7 +10,7 @@ from ortools.sat.python import cp_model
 from shapely.geometry import box
 from shapely.ops import unary_union
 
-from models import (
+from src.core.models import (
     UNITS_PER_FOOT,
     WALKABLE_RELATIONSHIPS,
     PlotSide,
@@ -30,7 +30,7 @@ from models import (
     format_imperial,
     units_to_sqft,
 )
-from rules import ArchitecturalRulesEngine, _shared_wall_span, evaluate_zone_bounds
+from src.core.rules import ArchitecturalRulesEngine, _shared_wall_span, evaluate_zone_bounds
 
 
 # ==============================================================================
