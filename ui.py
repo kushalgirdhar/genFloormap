@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,13 +25,20 @@ if _THIS_DIR not in sys.path:
 
 from src.core.cad_render import DXFRenderer, FloorPlanPipeline, PipelineResult
 from src.core.models import (
+    SketchDraft,
     ValidationGateError,
     format_imperial,
     units_to_inches,
     units_to_sqft,
 )
-from src.core.rules import ArchitecturalRulesEngine, RoomCatalog, build_spec_from_prompt
+from src.core.rules import (
+    ArchitecturalRulesEngine,
+    RoomCatalog,
+    build_spec_from_prompt,
+    build_spec_from_sketch_draft,
+)
 from src.core.solver import SolverError
+from src.sketch.sketch_vision import extract_sketch_draft
 
 _MAX_CACHED_PLANS = 24
 _PLAN_CACHE: OrderedDict[str, tuple[PipelineResult, dict[str, Any]]] = OrderedDict()
@@ -164,6 +172,94 @@ def generate_studio_plan(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     return HTTPStatus.OK, summary
 
 
+def extract_studio_sketch(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Extract an editable SketchDraft + annotated overlay PNG from a base64 sketch image."""
+    raw_b64 = str(payload.get("image_base64", "")).strip()
+    if not raw_b64:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing 'image_base64' sketch image."}
+    if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        img_bytes = base64.b64decode(raw_b64)
+    except Exception as exc:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid base64 image: {exc}"}
+
+    plot_override = str(payload.get("plot_override", "")).strip() or None
+    open_sides = payload.get("open_sides")
+    raw_front = str(payload.get("front_edge_override", "auto")).strip().lower()
+    front_edge_ovr = raw_front if raw_front in ("top", "bottom", "left", "right") else None
+
+    try:
+        catalog = RoomCatalog.from_file()
+        draft, overlay_png = extract_sketch_draft(
+            img_bytes,
+            catalog=catalog,
+            plot_override=plot_override,
+            open_sides_override=open_sides,
+            front_edge_override=front_edge_ovr,  # type: ignore[arg-type]
+        )
+    except Exception as exc:
+        return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    return HTTPStatus.OK, {
+        "ok": True,
+        "draft": draft.model_dump(mode="json"),
+        "overlay_png_base64": base64.b64encode(overlay_png).decode("ascii"),
+    }
+
+
+def generate_studio_from_sketch(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Rectify an extracted/reviewed SketchDraft and render CAD SVG + exports."""
+    raw_draft = payload.get("draft")
+    if not isinstance(raw_draft, dict):
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing 'draft' object."}
+
+    title = str(payload.get("title", "")).strip() or None
+    front_edge_ovr = str(payload.get("front_edge_override", "auto")).strip().lower()
+    if front_edge_ovr not in ("auto", "top", "bottom", "left", "right"):
+        front_edge_ovr = "auto"
+    show_tags = bool(payload.get("show_tags", True))
+    show_outer_dims = bool(payload.get("show_outer_dimensions", False))
+    timeout = payload.get("timeout")
+
+    try:
+        t0 = time.monotonic()
+        draft = SketchDraft(**raw_draft)
+        catalog = RoomCatalog.from_file()
+        catalog.style.show_outer_dimensions = show_outer_dims
+        engine = ArchitecturalRulesEngine(catalog=catalog)
+        spec = build_spec_from_sketch_draft(
+            draft,
+            front_edge_override=front_edge_ovr,  # type: ignore[arg-type]
+            title=title,
+            catalog=catalog,
+        )
+        t_lim = float(timeout) if timeout is not None else catalog.solver_config.timeout_seconds
+        pipeline = FloorPlanPipeline(rules_engine=engine, timeout_seconds=t_lim)
+        result = pipeline.run(spec, show_tags=show_tags)
+        elapsed = time.monotonic() - t0
+    except ValidationGateError as exc:
+        return HTTPStatus.UNPROCESSABLE_ENTITY, {
+            "ok": False,
+            "error": str(exc),
+            "issues": [
+                {"code": i.code, "message": i.message, "room_ids": i.room_ids}
+                for i in exc.report.errors
+            ],
+        }
+    except (SolverError, ValueError) as exc:
+        return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    summary = _build_plan_summary(result, elapsed)
+    summary["warnings"] = list(draft.warnings) + list(summary.get("warnings", []))
+    plan_id = _store_plan(result, summary)
+    summary["plan_id"] = plan_id
+    summary["svg"] = result.svg_drawing.as_svg()
+    return HTTPStatus.OK, summary
+
+
 def export_studio_bytes(plan_id: str | None, fmt: str) -> tuple[int, bytes, str, str]:
     """Export a cached plan into png, svg, pdf, dxf, or json bytes."""
     cached = _get_plan(plan_id)
@@ -233,7 +329,7 @@ _STUDIO_HTML = """<!doctype html>
       height: 100vh;
       overflow: hidden;
       display: grid;
-      grid-template-columns: 380px 1fr;
+      grid-template-columns: clamp(460px, 34vw, 560px) 1fr;
     }
     /* Left Studio Dock */
     .dock {
@@ -401,6 +497,97 @@ _STUDIO_HTML = """<!doctype html>
       transition: opacity 0.15s;
     }
     .gen-btn:disabled { opacity: 0.55; cursor: wait; }
+    .mode-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      background: #0f172a;
+      border: 1px solid var(--dock-border);
+      border-radius: 8px;
+      padding: 4px;
+    }
+    .mode-btn {
+      border: none;
+      background: transparent;
+      color: var(--dock-muted);
+      padding: 6px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .mode-btn.active { background: var(--accent-strong); color: #fff; }
+    select, input[type="file"] {
+      width: 100%;
+      background: #0f172a;
+      color: var(--dock-text);
+      border: 1px solid var(--dock-border);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+    .draft-preview {
+      width: 100%;
+      max-height: 340px;
+      object-fit: contain;
+      background: #0f172a;
+      border-radius: 6px;
+      border: 1px solid var(--dock-border);
+      display: none;
+      cursor: zoom-in;
+    }
+    .draft-preview-hint {
+      font-size: 11px;
+      color: var(--dock-muted);
+      text-align: center;
+      display: none;
+    }
+    .sketch-lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: rgba(2, 6, 23, 0.88);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      cursor: zoom-out;
+    }
+    .sketch-lightbox.open { display: flex; }
+    .sketch-lightbox img {
+      max-width: 92vw;
+      max-height: 90vh;
+      object-fit: contain;
+      border-radius: 8px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+      background: #fff;
+      cursor: default;
+    }
+    .lightbox-close {
+      position: fixed;
+      top: 16px;
+      right: 20px;
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #475569;
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .lightbox-close:hover { background: #334155; }
+    .draft-rooms { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow-y: auto; }
+    .draft-row {
+      display: grid;
+      grid-template-columns: 1fr 135px 28px;
+      gap: 6px;
+      align-items: center;
+      font-size: 11.5px;
+    }
+    .draft-row button {
+      background: #7f1d1d; color: #fecaca; border: none; border-radius: 4px; height: 28px; cursor: pointer;
+    }
     .history-list { display: flex; flex-direction: column; gap: 5px; }
     .hist-item {
       background: #0f172a;
@@ -551,6 +738,48 @@ _STUDIO_HTML = """<!doctype html>
       <span>Standalone</span>
     </div>
 
+    <div class="mode-switch">
+      <button class="mode-btn active" id="modePromptBtn" onclick="switchMode('prompt')">Text Prompt</button>
+      <button class="mode-btn" id="modeSketchBtn" onclick="switchMode('sketch')">From Sketch</button>
+    </div>
+
+    <div id="sketchDock" style="display:none; flex-direction:column; gap:12px;">
+      <div class="section">
+        <div class="sec-title">1. Upload Handwritten Sketch</div>
+        <input id="sketchFile" type="file" accept="image/*" />
+        <label for="sketchFrontSel">Front Side on Sketch Photo</label>
+        <select id="sketchFrontSel">
+          <option value="auto" selected>Auto-detect (from FRONT label or Porch)</option>
+          <option value="bottom">Bottom edge is Front</option>
+          <option value="top">Top edge is Front (Rotate 180°)</option>
+          <option value="left">Left edge is Front (Rotate 90° CCW)</option>
+          <option value="right">Right edge is Front (Rotate 90° CW)</option>
+        </select>
+        <label for="sketchPlotOverride">Plot Size Override (optional, e.g. 30x50)</label>
+        <input id="sketchPlotOverride" type="text" placeholder="Auto-detect from sketch" />
+        <button id="extractBtn" class="gen-btn" onclick="extractSketch()">Extract Layout Draft</button>
+      </div>
+
+      <div class="section" id="draftReviewSec" style="display:none;">
+        <div class="sec-title">2. Review Detected Rooms</div>
+        <img id="sketchOverlayImg" class="draft-preview" alt="Sketch Detection Overlay" title="Click to enlarge" onclick="openSketchLightbox()" />
+        <div id="sketchOverlayHint" class="draft-preview-hint">Click image to zoom</div>
+        <label for="draftPlotInput">Detected Plot Size</label>
+        <input id="draftPlotInput" type="text" />
+        <label for="draftFrontSel">Front Orientation for CAD Gate</label>
+        <select id="draftFrontSel">
+          <option value="auto" selected>Auto (move Porch to Front if needed)</option>
+          <option value="bottom">Keep Bottom as Front</option>
+          <option value="top">Top is Front (Rotate 180°)</option>
+          <option value="left">Left is Front (Rotate 90° CCW)</option>
+          <option value="right">Right is Front (Rotate 90° CW)</option>
+        </select>
+        <div class="draft-rooms" id="draftRoomsList"></div>
+        <button id="sketchGenBtn" class="gen-btn" onclick="generateFromSketch()">Generate CAD Plan</button>
+      </div>
+    </div>
+
+    <div id="promptDock" style="display:flex; flex-direction:column; gap:14px;">
     <div class="section">
       <div class="sec-title">1. Plot Size</div>
       <input id="plotInput" type="text" value="35x55" placeholder="e.g. 30x40 or 25x50" />
@@ -602,6 +831,7 @@ _STUDIO_HTML = """<!doctype html>
     </div>
 
     <button id="genBtn" class="gen-btn" onclick="generatePlan()">Generate Floor Plan</button>
+    </div>
 
     <div class="section" id="historySec" style="display:none;">
       <div class="sec-title">Recent Plans</div>
@@ -817,12 +1047,140 @@ _STUDIO_HTML = """<!doctype html>
       window.location.href = `/api/export?plan_id=${encodeURIComponent(currentPlanId)}&fmt=${encodeURIComponent(fmt)}`;
     }
 
+    let currentDraft = null;
+    const ROOM_TYPES_OPT = ["bedroom","porch","kitchen","living_room","dining_room","store","toilet","puja","ots","lobby","staircase"];
+
+    function switchMode(mode) {
+      const isSketch = mode === "sketch";
+      document.getElementById("modePromptBtn").classList.toggle("active", !isSketch);
+      document.getElementById("modeSketchBtn").classList.toggle("active", isSketch);
+      document.getElementById("promptDock").style.display = isSketch ? "none" : "flex";
+      document.getElementById("sketchDock").style.display = isSketch ? "flex" : "none";
+    }
+
+    function renderDraftRooms() {
+      const list = document.getElementById("draftRoomsList");
+      if (!currentDraft) { list.innerHTML = ""; return; }
+      list.innerHTML = currentDraft.rooms.map((r, idx) => `
+        <div class="draft-row">
+          <select onchange="currentDraft.rooms[${idx}].type = this.value; currentDraft.rooms[${idx}].label = this.value.toUpperCase().replace('_',' ');">
+            ${ROOM_TYPES_OPT.map(t => `<option value="${t}" ${r.type === t ? "selected" : ""}>${t} (${r.ocr_engine})</option>`).join("")}
+          </select>
+          <input type="text" value="${r.label}" onchange="currentDraft.rooms[${idx}].label = this.value;" />
+          <button onclick="currentDraft.rooms.splice(${idx}, 1); renderDraftRooms();">×</button>
+        </div>
+      `).join("");
+    }
+
+    async function extractSketch() {
+      const fileInput = document.getElementById("sketchFile");
+      const err = document.getElementById("errBanner");
+      err.classList.remove("err"); err.textContent = "";
+      if (!fileInput.files || !fileInput.files[0]) {
+        err.textContent = "Choose a handwritten sketch image first.";
+        err.classList.add("err");
+        return;
+      }
+      const btn = document.getElementById("extractBtn");
+      btn.disabled = true; btn.textContent = "Running CV + OCR...";
+      try {
+        const b64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reject;
+          reader.readAsDataURL(fileInput.files[0]);
+        });
+        const res = await fetch("/api/sketch/extract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            image_base64: b64,
+            plot_override: document.getElementById("sketchPlotOverride").value,
+            front_edge_override: document.getElementById("sketchFrontSel").value,
+            open_sides: activeSides(),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          err.textContent = data.error || "Sketch extraction failed.";
+          err.classList.add("err");
+          return;
+        }
+        currentDraft = data.draft;
+        document.getElementById("draftReviewSec").style.display = "flex";
+        document.getElementById("draftPlotInput").value = currentDraft.plot_text;
+        const img = document.getElementById("sketchOverlayImg");
+        if (data.overlay_png_base64) {
+          img.src = "data:image/png;base64," + data.overlay_png_base64;
+          img.style.display = "block";
+          document.getElementById("sketchOverlayHint").style.display = "block";
+        }
+        renderDraftRooms();
+      } catch (e) {
+        err.textContent = "Extract failed: " + e.message;
+        err.classList.add("err");
+      } finally {
+        btn.disabled = false; btn.textContent = "Extract Layout Draft";
+      }
+    }
+
+    async function generateFromSketch() {
+      if (!currentDraft) return;
+      const err = document.getElementById("errBanner");
+      err.classList.remove("err"); err.textContent = "";
+      currentDraft.plot_text = document.getElementById("draftPlotInput").value.trim() || currentDraft.plot_text;
+      const btn = document.getElementById("sketchGenBtn");
+      btn.disabled = true; btn.textContent = "Rectifying Layout...";
+      try {
+        const res = await fetch("/api/sketch/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            draft: currentDraft,
+            front_edge_override: document.getElementById("draftFrontSel").value,
+            title: document.getElementById("titleInput").value,
+            show_tags: document.getElementById("showTags").checked,
+            show_outer_dimensions: document.getElementById("showOuterDims").checked,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          err.textContent = data.error || "Failed to generate CAD plan from sketch.";
+          err.classList.add("err");
+          return;
+        }
+        showPlan(data);
+        addHistory(data);
+      } catch (e) {
+        err.textContent = "Sketch CAD failed: " + e.message;
+        err.classList.add("err");
+      } finally {
+        btn.disabled = false; btn.textContent = "Generate CAD Plan";
+      }
+    }
+
+    function openSketchLightbox() {
+      const src = document.getElementById("sketchOverlayImg").src;
+      if (!src) return;
+      document.getElementById("sketchLightboxImg").src = src;
+      document.getElementById("sketchLightbox").classList.add("open");
+    }
+
+    function closeSketchLightbox() {
+      document.getElementById("sketchLightbox").classList.remove("open");
+    }
+
     document.addEventListener("keydown", e => {
+      if (e.key === "Escape") closeSketchLightbox();
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") generatePlan();
     });
 
     renderSteppers();
   </script>
+  <div id="sketchLightbox" class="sketch-lightbox" onclick="if (event.target === this) closeSketchLightbox()">
+    <button class="lightbox-close" onclick="closeSketchLightbox()">Close (Esc)</button>
+    <img id="sketchLightboxImg" alt="Enlarged Sketch Detection Overlay" />
+  </div>
 </body>
 </html>
 """
@@ -859,7 +1217,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        if parsed.path != "/api/generate":
+        routes = {
+            "/api/generate": generate_studio_plan,
+            "/api/sketch/extract": extract_studio_sketch,
+            "/api/sketch/generate": generate_studio_from_sketch,
+        }
+        handler = routes.get(parsed.path)
+        if handler is None:
             self._send_bytes(HTTPStatus.NOT_FOUND, b'{"ok":false,"error":"Not found"}', "application/json")
             return
         length = int(self.headers.get("Content-Length", "0"))
@@ -869,7 +1233,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             self._send_bytes(HTTPStatus.BAD_REQUEST, b'{"ok":false,"error":"Invalid JSON"}', "application/json")
             return
-        status, body = generate_studio_plan(payload)
+        status, body = handler(payload)
         self._send_bytes(status, json.dumps(body, ensure_ascii=False).encode("utf-8"), "application/json")
 
 

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
+import difflib
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
 
 from src.core.models import (
     WALKABLE_RELATIONSHIPS,
@@ -20,6 +22,13 @@ from src.core.models import (
     RoomRequirement,
     RoomRuleConfig,
     RoomType,
+    SketchConfig,
+    SketchDraft,
+    SketchNormRect,
+    SketchPlotSpec,
+    SketchRoomHint,
+    SketchSpatialOrder,
+    SketchTouchingPair,
     SolverConfig,
     SolvedLayout,
     SolvedRoom,
@@ -61,6 +70,7 @@ class RoomCatalog:
         self.zones = ZonesConfig(**config_data.get("zones", {}))
         self.solver_config = SolverConfig(**config_data.get("solver", {}))
         self.style = StyleConfig(**config_data.get("style", {}))
+        self.sketch_config = SketchConfig(**config_data.get("sketch", {}))
 
         # Backwards-compatible convenience attributes backed by self.openings
         self.room_door_width: int = self.openings.room_door_width
@@ -149,6 +159,58 @@ class RoomCatalog:
             "'bedroom', 'porch', 'kitchen', 'living room', 'dining room', 'store', "
             "'toilet', 'pooja', 'ots', 'lobby', 'stairs'."
         )
+
+    def fuzzy_resolve_room_alias(
+        self,
+        raw_name: str,
+        score_cutoff: int | None = None,
+    ) -> tuple[RoomType, str, float]:
+        """Resolve noisy OCR room text using exact lookup first, then RapidFuzz/difflib."""
+        cleaned = self._normalize_text(raw_name)
+        cleaned = re.sub(r"[^a-z0-9.\s-]+", " ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-")
+        if not cleaned or len(cleaned) < 2:
+            raise ValueError(f"Empty or too-short OCR token: {raw_name!r}")
+
+        try:
+            rtype, label = self.resolve_room_alias(cleaned)
+            return rtype, label, 100.0
+        except ValueError:
+            pass
+
+        base_cutoff = float(score_cutoff if score_cutoff is not None else self.sketch_config.fuzzy_alias_cutoff)
+        cutoff = min(base_cutoff, 72.0) if len(cleaned) >= 5 else base_cutoff
+        alias_strings = [rule.alias for rule in self.aliases]
+        compact_map = {re.sub(r"[.\s]+", "", rule.alias): rule for rule in self.aliases}
+        compact_query = re.sub(r"[.\s]+", "", cleaned)
+
+        best_alias: str | None = None
+        best_score = 0.0
+
+        try:
+            from rapidfuzz import fuzz, process
+
+            match = process.extractOne(cleaned, alias_strings, scorer=fuzz.WRatio, score_cutoff=cutoff)
+            if match is not None:
+                best_alias, best_score = str(match[0]), float(match[1])
+            compact_match = process.extractOne(
+                compact_query, list(compact_map.keys()), scorer=fuzz.WRatio, score_cutoff=cutoff
+            )
+            if compact_match is not None and float(compact_match[1]) > best_score:
+                best_alias = compact_map[str(compact_match[0])].alias
+                best_score = float(compact_match[1])
+        except ImportError:
+            matches = difflib.get_close_matches(cleaned, alias_strings, n=1, cutoff=cutoff / 100.0)
+            if matches:
+                best_alias = matches[0]
+                best_score = difflib.SequenceMatcher(None, cleaned, best_alias).ratio() * 100.0
+
+        if best_alias is not None:
+            for rule in self.aliases:
+                if rule.alias == best_alias:
+                    return rule.room_type, rule.label, best_score
+
+        raise ValueError(f"Could not fuzzy-match OCR token {raw_name!r} (cutoff={cutoff}).")
 
     def resolve_default_dataset_path(self, explicit_path: Path | str | None = None) -> Path:
         """Resolve dataset path from explicit override or configured default paths."""
@@ -415,6 +477,153 @@ def infer_default_relationships(
     return rules
 
 
+def infer_sketch_relationships(
+    spec: SketchPlotSpec,
+    catalog: "RoomCatalog | None" = None,
+) -> list[RelationshipRule]:
+    """Infer walkable doors, open arches, and OTS vents strictly from sketch touching pairs."""
+    active_catalog = catalog or RoomCatalog.from_file()
+    tmpl = active_catalog.relationship_templates
+    rules: list[RelationshipRule] = list(spec.relationships)
+    if not spec.rooms:
+        return rules
+
+    by_id = {r.id: r for r in spec.rooms}
+    walkable_pairs: set[tuple[str, str]] = {
+        tuple(sorted((r.source, r.target)))
+        for r in rules
+        if r.relationship in WALKABLE_RELATIONSHIPS
+    }
+    existing_keys = {(tuple(sorted((r.source, r.target))), r.relationship) for r in rules}
+
+    def _add(src: str, dst: str, rel: RelationshipType, mandatory: bool = True) -> None:
+        if src == dst:
+            return
+        pair = tuple(sorted((src, dst)))
+        if rel in WALKABLE_RELATIONSHIPS and pair in walkable_pairs:
+            return
+        key = (pair, rel)
+        if key not in existing_keys:
+            existing_keys.add(key)
+            if rel in WALKABLE_RELATIONSHIPS:
+                walkable_pairs.add(pair)
+            rules.append(RelationshipRule(source=src, target=dst, relationship=rel, mandatory=mandatory))
+
+    # Build adjacency map from touching pairs (excluding non-walkable OTS for circulation routing)
+    adj: dict[str, list[tuple[str, float]]] = {r.id: [] for r in spec.rooms}
+    for tp in spec.touching_pairs:
+        if tp.room_a in by_id and tp.room_b in by_id:
+            adj[tp.room_a].append((tp.room_b, tp.contact_ratio))
+            adj[tp.room_b].append((tp.room_a, tp.contact_ratio))
+
+    # Identify entrance anchor: Porch -> Lobby -> Living Room -> first room
+    entry_priority = list(tmpl.entrance_types) + list(tmpl.reception_types) + list(tmpl.hub_types)
+    entrance: RoomRequirement | None = None
+    for rt in entry_priority:
+        entrance = next((r for r in spec.rooms if r.type == rt), None)
+        if entrance is not None:
+            break
+    if entrance is None:
+        entrance = spec.rooms[0]
+
+    # Parent preference ranking for routing circulation cleanly (avoid routing via toilets/stores/OTS)
+    def _parent_rank(req: RoomRequirement) -> int:
+        if req.type == RoomType.LOBBY:
+            return 0
+        if req.type in {RoomType.LIVING_ROOM, RoomType.DINING_ROOM}:
+            return 1
+        if req.type == RoomType.PORCH:
+            return 2
+        if req.type == RoomType.BEDROOM:
+            return 3
+        if req.type == RoomType.KITCHEN:
+            return 4
+        if req.type in {RoomType.STAIRCASE, RoomType.STORE, RoomType.PUJA}:
+            return 5
+        if req.type == RoomType.TOILET:
+            return 6
+        return 9
+
+    def _edge_rel(parent: RoomRequirement, child: RoomRequirement) -> RelationshipType:
+        pair_types = {parent.type, child.type}
+        if RoomType.STAIRCASE in pair_types and (
+            pair_types & {RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.DINING_ROOM, RoomType.PORCH}
+        ):
+            return RelationshipType.OPEN_ARCH_CONNECTION
+        if RoomType.DINING_ROOM in pair_types and (
+            pair_types & {RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.PORCH}
+        ):
+            return RelationshipType.OPEN_ARCH_CONNECTION
+        return RelationshipType.DOOR_CONNECTION
+
+    # Best-parent BFS over touching rooms (hubs expand before bedrooms/service rooms)
+    visited: set[str] = {entrance.id}
+    queue: deque[str] = deque([entrance.id])
+    # Process hubs first by sorting neighbors by child importance & parent priority
+    while queue:
+        # Pick highest-priority parent currently in queue so hubs claim their neighbors first
+        best_idx = min(range(len(queue)), key=lambda i: _parent_rank(by_id[queue[i]]))
+        curr_id = queue[best_idx]
+        del queue[best_idx]
+        curr = by_id[curr_id]
+        if active_catalog.get(curr.type).is_open_to_sky:
+            continue
+
+        neighbors = sorted(
+            adj.get(curr_id, []),
+            key=lambda item: (-item[1], _parent_rank(by_id[item[0]])),
+        )
+        for nbr_id, _ratio in neighbors:
+            if nbr_id in visited:
+                continue
+            nbr = by_id[nbr_id]
+            nbr_cfg = active_catalog.get(nbr.type)
+            if nbr_cfg.is_open_to_sky:
+                continue
+            if nbr_cfg.requires_access:
+                _add(curr_id, nbr_id, _edge_rel(curr, nbr), mandatory=True)
+                visited.add(nbr_id)
+                queue.append(nbr_id)
+
+    # Fallback: if any accessible room wasn't reached (e.g., thin wall missed contact), attach to closest hub/room
+    hints = spec.room_hints
+    for req in spec.rooms:
+        cfg = active_catalog.get(req.type)
+        if not cfg.requires_access or req.id in visited:
+            continue
+        candidates = [by_id[vid] for vid in visited if not active_catalog.get(by_id[vid].type).is_open_to_sky]
+        if not candidates:
+            continue
+
+        def _dist_score(cand: RoomRequirement) -> tuple[int, float]:
+            ha = hints.get(req.id)
+            hb = hints.get(cand.id)
+            if ha and hb:
+                cax, cay = (ha.norm_x1 + ha.norm_x2) / 2.0, (ha.norm_y1 + ha.norm_y2) / 2.0
+                cbx, cby = (hb.norm_x1 + hb.norm_x2) / 2.0, (hb.norm_y1 + hb.norm_y2) / 2.0
+                dist = abs(cax - cbx) + abs(cay - cby)
+            else:
+                dist = 1.0
+            return (_parent_rank(cand), dist)
+
+        best_parent = min(candidates, key=_dist_score)
+        _add(best_parent.id, req.id, _edge_rel(best_parent, req), mandatory=True)
+        visited.add(req.id)
+
+    # Connect touching O.T.S. shafts for ventilation (non-mandatory)
+    for tp in spec.touching_pairs:
+        if tp.room_a not in by_id or tp.room_b not in by_id:
+            continue
+        ra, rb = by_id[tp.room_a], by_id[tp.room_b]
+        ca, cb = active_catalog.get(ra.type), active_catalog.get(rb.type)
+        if ca.is_open_to_sky and (cb.requires_ventilation or cb.requires_natural_light):
+            _add(rb.id, ra.id, RelationshipType.VENTILATION_CONNECTION, mandatory=False)
+        elif cb.is_open_to_sky and (ca.requires_ventilation or ca.requires_natural_light):
+            _add(ra.id, rb.id, RelationshipType.VENTILATION_CONNECTION, mandatory=False)
+
+    return rules
+
+
 # ==============================================================================
 # ARCHITECTURAL RULES ENGINE
 # ==============================================================================
@@ -460,6 +669,8 @@ class ArchitecturalRulesEngine:
 
     def resolved_relationships(self, spec: PlotSpec) -> list[RelationshipRule]:
         """Return explicit + inferred architectural relationship rules."""
+        if isinstance(spec, SketchPlotSpec):
+            return infer_sketch_relationships(spec, catalog=self.catalog)
         return infer_default_relationships(spec, catalog=self.catalog)
 
     def effective_zones(self, req: RoomRequirement) -> tuple[list[ZoneName], list[ZoneName]]:
@@ -496,19 +707,23 @@ class ArchitecturalRulesEngine:
                 "(for example: adding 'lobby' gives bedrooms and kitchen a shared hallway).",
             )
 
+        is_sketch = isinstance(spec, SketchPlotSpec) and spec.sketch_faithful
+        sketch_floor = self.catalog.sketch_config.sketch_min_room_floor_units
         total_min_area = 0
         for req in spec.rooms:
             min_w, min_l, _ = self.effective_room_bounds(req)
+            eff_w = min(min_w, sketch_floor) if is_sketch else min_w
+            eff_l = min(min_l, sketch_floor) if is_sketch else min_l
             if req.target_width is not None and req.target_length is not None:
-                fits_direct = req.target_width >= min_w and req.target_length >= min_l
-                fits_rotated = req.target_width >= min_l and req.target_length >= min_w
+                fits_direct = req.target_width >= eff_w and req.target_length >= eff_l
+                fits_rotated = req.target_width >= eff_l and req.target_length >= eff_w
                 if not (fits_direct or fits_rotated):
                     report.add_error(
                         "BELOW_MIN_DIMENSIONS",
                         f"Room '{req.id}' size ({format_imperial(req.target_width)} × "
                         f"{format_imperial(req.target_length)}) is too small to be usable — minimum is "
-                        f"{format_imperial(min_w)} × {format_imperial(min_l)} "
-                        f"(for example: set '{req.id}' to at least {format_imperial(min_w)} × {format_imperial(min_l)}).",
+                        f"{format_imperial(eff_w)} × {format_imperial(eff_l)} "
+                        f"(for example: set '{req.id}' to at least {format_imperial(eff_w)} × {format_imperial(eff_l)}).",
                         [req.id],
                     )
                 if req.target_width > spec.width or req.target_length > spec.length:
@@ -522,7 +737,7 @@ class ArchitecturalRulesEngine:
                     )
                 total_min_area += req.target_width * req.target_length
             else:
-                total_min_area += min_w * min_l
+                total_min_area += eff_w * eff_l
 
         plot_area = spec.width * spec.length
         if total_min_area > plot_area:
@@ -580,14 +795,32 @@ class ArchitecturalRulesEngine:
                 fits_direct = room.width >= min_w and room.length >= min_l
                 fits_rotated = room.width >= min_l and room.length >= min_w
                 if not (fits_direct or fits_rotated):
-                    report.add_error(
-                        "SOLVED_BELOW_MIN",
-                        f"Room '{room.id}' solved to {format_imperial(room.width)} × "
-                        f"{format_imperial(room.length)}, which is smaller than its minimum usable size "
-                        f"{format_imperial(min_w)} × {format_imperial(min_l)} "
-                        "(for example: remove a room or try a larger plot).",
-                        [room.id],
-                    )
+                    if isinstance(spec, SketchPlotSpec) and spec.sketch_faithful:
+                        floor_u = self.catalog.sketch_config.sketch_min_room_floor_units
+                        if room.width >= floor_u and room.length >= floor_u:
+                            report.add_warning(
+                                "SKETCH_COMPACT_ROOM",
+                                f"Room '{room.id}' solved to {format_imperial(room.width)} × "
+                                f"{format_imperial(room.length)} to stay faithful to the sketch "
+                                f"(catalog minimum is {format_imperial(min_w)} × {format_imperial(min_l)}).",
+                                [room.id],
+                            )
+                        else:
+                            report.add_error(
+                                "SOLVED_BELOW_MIN",
+                                f"Room '{room.id}' solved to {format_imperial(room.width)} × "
+                                f"{format_imperial(room.length)}, below minimum {format_imperial(floor_u)} × {format_imperial(floor_u)}.",
+                                [room.id],
+                            )
+                    else:
+                        report.add_error(
+                            "SOLVED_BELOW_MIN",
+                            f"Room '{room.id}' solved to {format_imperial(room.width)} × "
+                            f"{format_imperial(room.length)}, which is smaller than its minimum usable size "
+                            f"{format_imperial(min_w)} × {format_imperial(min_l)} "
+                            "(for example: remove a room or try a larger plot).",
+                            [room.id],
+                        )
                 if not req.allow_dimension_flex:
                     if req.target_width is not None and req.target_length is not None:
                         allowed_pairs = {(req.target_width, req.target_length)}
@@ -812,7 +1045,12 @@ def parse_plot_dimensions(plot_text: str) -> tuple[int, int]:
                 "(for example: '25x50' or \"30'-0\\\" x 40'-0\\\"\")."
             )
         normalized = f"{parts[0].strip()}' x {parts[1].strip()}'"
-    return parse_dimension_pair(normalized)
+    w, l = parse_dimension_pair(normalized)
+    if w <= 0 or l <= 0:
+        raise ValueError(
+            f"Plot dimensions must both be greater than 0, got {plot_text!r} (for example: '30x50')."
+        )
+    return w, l
 
 
 def parse_room_names(
@@ -910,4 +1148,278 @@ def build_spec_from_prompt(
         internal_wall_thickness=active_catalog.internal_wall_thickness,
         rooms=rooms,
         title=title or None,
+    )
+
+
+def _rotate_norm_coords(
+    nx1: float,
+    ny1: float,
+    nx2: float,
+    ny2: float,
+    front_edge: Literal["top", "bottom", "left", "right"],
+) -> tuple[float, float, float, float]:
+    """Rotate normalized [0..1] box so `front_edge` lands at bottom (`ny2 == 1.0`)."""
+    def _rot_pt(x: float, y: float) -> tuple[float, float]:
+        if front_edge == "bottom":
+            return x, y
+        if front_edge == "top":
+            return 1.0 - x, 1.0 - y
+        if front_edge == "left":
+            return y, 1.0 - x  # 90° CCW puts left edge (x=0) at bottom (y'=1)
+        return 1.0 - y, x  # 90° CW puts right edge (x=1) at bottom (y'=1)
+
+    p1 = _rot_pt(nx1, ny1)
+    p2 = _rot_pt(nx2, ny2)
+    return (
+        round(max(0.0, min(1.0, min(p1[0], p2[0]))), 4),
+        round(max(0.0, min(1.0, min(p1[1], p2[1]))), 4),
+        round(max(0.0, min(1.0, max(p1[0], p2[0]))), 4),
+        round(max(0.0, min(1.0, max(p1[1], p2[1]))), 4),
+    )
+
+
+def reorient_sketch_draft(
+    draft: SketchDraft,
+    front_edge: Literal["top", "bottom", "left", "right"],
+) -> SketchDraft:
+    """Rotate a SketchDraft so the specified `front_edge` becomes the bottom FRONT edge."""
+    if front_edge == "bottom":
+        return draft
+
+    rotated_rooms: list[SketchRoomHint] = []
+    for hint in draft.rooms:
+        rx1, ry1, rx2, ry2 = _rotate_norm_coords(hint.norm_x1, hint.norm_y1, hint.norm_x2, hint.norm_y2, front_edge)
+        r_rects = [
+            SketchNormRect(
+                x1=c[0],
+                y1=c[1],
+                x2=c[2],
+                y2=c[3],
+            )
+            for rc in hint.norm_rects
+            for c in [_rotate_norm_coords(rc.x1, rc.y1, rc.x2, rc.y2, front_edge)]
+        ]
+        touches: list[PlotSide] = []
+        if rx1 <= 0.05:
+            touches.append(PlotSide.LEFT)
+        if rx2 >= 0.95:
+            touches.append(PlotSide.RIGHT)
+        if ry1 <= 0.05:
+            touches.append(PlotSide.REAR)
+        if ry2 >= 0.95:
+            touches.append(PlotSide.FRONT)
+        rotated_rooms.append(
+            hint.model_copy(
+                update={
+                    "norm_x1": rx1,
+                    "norm_y1": ry1,
+                    "norm_x2": rx2,
+                    "norm_y2": ry2,
+                    "norm_rects": r_rects,
+                    "touches_sides": touches,
+                }
+            )
+        )
+
+    # Recompute spatial orders from rotated room boxes
+    new_orders: list[SketchSpatialOrder] = []
+    tol_ord = 0.05
+    for i in range(len(rotated_rooms)):
+        for j in range(i + 1, len(rotated_rooms)):
+            ha, hb = rotated_rooms[i], rotated_rooms[j]
+            v_ov = min(ha.norm_y2, hb.norm_y2) - max(ha.norm_y1, hb.norm_y1)
+            h_ov = min(ha.norm_x2, hb.norm_x2) - max(ha.norm_x1, hb.norm_x1)
+            if v_ov > 0.04:
+                if ha.norm_x2 <= hb.norm_x1 + tol_ord:
+                    new_orders.append(SketchSpatialOrder(source=ha.id, target=hb.id, relation="left_of"))
+                elif hb.norm_x2 <= ha.norm_x1 + tol_ord:
+                    new_orders.append(SketchSpatialOrder(source=hb.id, target=ha.id, relation="left_of"))
+            if h_ov > 0.04:
+                if ha.norm_y2 <= hb.norm_y1 + tol_ord:
+                    new_orders.append(SketchSpatialOrder(source=ha.id, target=hb.id, relation="above"))
+                elif hb.norm_y2 <= ha.norm_y1 + tol_ord:
+                    new_orders.append(SketchSpatialOrder(source=hb.id, target=ha.id, relation="above"))
+
+    flip_axis = front_edge in ("left", "right")
+    new_touching = [
+        tp.model_copy(
+            update={
+                "axis": ("vertical" if tp.axis == "horizontal" else "horizontal") if flip_axis else tp.axis
+            }
+        )
+        for tp in draft.touching_pairs
+    ]
+
+    new_gate_x = draft.gate_hint_x
+    if new_gate_x is not None:
+        new_gate_x = (1.0 - new_gate_x) if front_edge == "top" else None
+
+    return draft.model_copy(
+        update={
+            "front_edge_detected": "bottom",
+            "gate_hint_x": new_gate_x,
+            "rooms": rotated_rooms,
+            "spatial_orders": new_orders,
+            "touching_pairs": new_touching,
+        }
+    )
+
+
+def infer_front_edge_from_perimeter(
+    room_boxes: list[tuple[RoomType, float, float, float, float, bool]],
+    catalog: RoomCatalog,
+    gate_edges: set[str] | None = None,
+) -> Literal["top", "bottom", "left", "right"]:
+    """Universally infer which sketch edge is FRONT using config-driven room & gate signals.
+
+    Each item in `room_boxes` is (room_type, nx1, ny1, nx2, ny2, is_fallback).
+    """
+    if not room_boxes:
+        return "bottom"
+
+    tmpl = catalog.relationship_templates
+    scfg = catalog.solver_config
+    entrance_types = set(tmpl.entrance_types)
+    gate_hosts = set(catalog.style.main_gate_room_priority) | set(scfg.front_anchored_room_types)
+    avoid_front = set(scfg.avoid_front_edge_room_types) | {RoomType.KITCHEN}
+
+    hub_count = sum(1 for rt, *_ in room_boxes if rt in set(tmpl.hub_types))
+    edge_tol = 0.08
+    gate_set = gate_edges or set()
+
+    def _edge_span(side: str, nx1: float, ny1: float, nx2: float, ny2: float) -> float | None:
+        if side == "bottom" and ny2 >= 1.0 - edge_tol:
+            return max(0.0, nx2 - nx1)
+        if side == "top" and ny1 <= edge_tol:
+            return max(0.0, nx2 - nx1)
+        if side == "left" and nx1 <= edge_tol:
+            return max(0.0, ny2 - ny1)
+        if side == "right" and nx2 >= 1.0 - edge_tol:
+            return max(0.0, ny2 - ny1)
+        return None
+
+    scores: dict[Literal["top", "bottom", "left", "right"], float] = {
+        "bottom": 5.0,
+        "top": 0.0,
+        "left": 0.0,
+        "right": 0.0,
+    }
+    for side in ("bottom", "top", "left", "right"):
+        if side in gate_set:
+            scores[side] += 80.0
+        for rtype, nx1, ny1, nx2, ny2, is_fb in room_boxes:
+            span = _edge_span(side, nx1, ny1, nx2, ny2)
+            if span is None:
+                continue
+            if rtype in entrance_types:
+                scores[side] += 120.0 * (0.4 + span)
+            elif rtype in gate_hosts:
+                scores[side] += 25.0 * (0.4 + span)
+                if is_fb and span >= 0.55:
+                    scores[side] += 55.0
+                if hub_count >= 2:
+                    scores[side] += 20.0
+            elif rtype in avoid_front:
+                scores[side] -= 35.0 * (0.5 + span)
+
+    best_side = max(scores, key=lambda s: scores[s])
+    if best_side != "bottom" and scores[best_side] > scores["bottom"] + 10.0:
+        return best_side
+    return "bottom"
+
+
+def _infer_porch_rotation_edge(
+    draft: SketchDraft,
+    catalog: RoomCatalog | None = None,
+) -> Literal["top", "bottom", "left", "right"] | None:
+    """Determine if draft needs rotation so the architectural FRONT edge lands at bottom."""
+    active_catalog = catalog or RoomCatalog.from_file()
+    boxes = [
+        (
+            r.type,
+            r.norm_x1,
+            r.norm_y1,
+            r.norm_x2,
+            r.norm_y2,
+            r.ocr_engine == "fallback",
+        )
+        for r in draft.rooms
+    ]
+    best = infer_front_edge_from_perimeter(boxes, active_catalog)
+    return best if best != "bottom" else None
+
+
+def build_spec_from_sketch_draft(
+    draft: SketchDraft,
+    plot_override: str | None = None,
+    open_sides_override: list[PlotSide | str] | None = None,
+    front_edge_override: Literal["auto", "top", "bottom", "left", "right"] | None = "auto",
+    title: str | None = None,
+    floor: str = "ground floor",
+    spec_id: str = "sketch_plan",
+    sketch_faithful: bool = True,
+    catalog: RoomCatalog | None = None,
+) -> SketchPlotSpec:
+    """Convert an extracted/reviewed SketchDraft into a SketchPlotSpec for CP-SAT rectification."""
+    active_catalog = catalog or RoomCatalog.from_file()
+    if front_edge_override in ("top", "left", "right"):
+        draft = reorient_sketch_draft(draft, front_edge_override)  # type: ignore[arg-type]
+    elif front_edge_override in ("auto", None):
+        rot_edge = _infer_porch_rotation_edge(draft, catalog=active_catalog)
+        if rot_edge is not None:
+            draft = reorient_sketch_draft(draft, rot_edge)
+
+    plot_text = (plot_override or draft.plot_text or "30x50").strip()
+    plot_w, plot_l = parse_plot_dimensions(plot_text)
+
+    if open_sides_override is not None:
+        sides = [s if isinstance(s, PlotSide) else PlotSide(s.lower()) for s in open_sides_override]
+    elif draft.open_sides:
+        sides = list(draft.open_sides)
+    else:
+        sides = [PlotSide.FRONT]
+
+    rooms: list[RoomRequirement] = []
+    room_hints: dict[str, SketchRoomHint] = {}
+    seen_ids: dict[str, int] = {}
+
+    for hint in draft.rooms:
+        base_id = hint.id.strip() or hint.type.value
+        if base_id in seen_ids:
+            seen_ids[base_id] += 1
+            rid = f"{base_id}_{seen_ids[base_id]}"
+        else:
+            seen_ids[base_id] = 1
+            rid = base_id
+
+        normalized_hint = hint.model_copy(update={"id": rid})
+        room_hints[rid] = normalized_hint
+        rooms.append(
+            RoomRequirement(
+                id=rid,
+                type=normalized_hint.type,
+                label=normalized_hint.label or active_catalog.get(normalized_hint.type).label_prefix,
+                target_width=normalized_hint.target_width,
+                target_length=normalized_hint.target_length,
+                allow_dimension_flex=(
+                    normalized_hint.target_width is None or normalized_hint.target_length is None
+                ),
+            )
+        )
+
+    return SketchPlotSpec(
+        id=spec_id,
+        width=plot_w,
+        length=plot_l,
+        open_sides=sides,
+        floor=floor,
+        external_wall_thickness=active_catalog.external_wall_thickness,
+        internal_wall_thickness=active_catalog.internal_wall_thickness,
+        rooms=rooms,
+        title=title or None,
+        room_hints=room_hints,
+        spatial_orders=list(draft.spatial_orders),
+        touching_pairs=list(draft.touching_pairs),
+        gate_hint_x=draft.gate_hint_x,
+        sketch_faithful=sketch_faithful,
     )

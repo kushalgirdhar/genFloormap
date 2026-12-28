@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import Any
 
 import networkx as nx
 from ortools.sat.python import cp_model
@@ -21,6 +22,7 @@ from src.core.models import (
     RoomRect,
     RoomRequirement,
     RoomType,
+    SketchPlotSpec,
     SolvedLayout,
     SolvedRoom,
     StaircaseSpec,
@@ -1864,3 +1866,312 @@ class LayoutSolver:
             f"(for example: add a central 'lobby', reduce one room, or increase plot size). (status={status_name})",
             code="SOLVER_INFEASIBLE",
         )
+
+
+class SketchRectifierSolver:
+    """Rectifies noisy handwritten sketch room regions onto an exact CAD half-inch grid."""
+
+    def __init__(
+        self,
+        rules_engine: ArchitecturalRulesEngine,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        self.rules_engine = rules_engine
+        self.timeout_seconds = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else rules_engine.catalog.solver_config.timeout_seconds
+        )
+
+    def solve(self, spec: SketchPlotSpec, topology: TopologyPlan) -> SolvedLayout:
+        """Snap sketch room hints into non-overlapping CAD rectangles preserving layout topology."""
+        model = cp_model.CpModel()
+        plot_w = spec.width
+        plot_l = spec.length
+        ext_t = spec.external_wall_thickness
+        int_t = spec.internal_wall_thickness
+
+        catalog = self.rules_engine.catalog
+        scfg = catalog.solver_config
+        sk_cfg = catalog.sketch_config
+        snap = max(1, sk_cfg.snap_units)
+        front_open_types = set(scfg.front_open_room_types)
+
+        inner_w = max(1, plot_w - 2 * ext_t)
+        inner_l = max(1, plot_l - ext_t)
+        floor_u = sk_cfg.sketch_min_room_floor_units
+
+        def _snap(val: float, lo: int, hi: int) -> int:
+            snapped = int(round(val / snap) * snap)
+            return max(lo, min(hi, snapped))
+
+        # Cluster nearly-collinear normalized edges (<= 3% plot span) to prevent tiny corner slivers
+        def _align_coords(vals: list[float], tol: float = 0.03) -> dict[float, float]:
+            if not vals:
+                return {}
+            sorted_v = sorted(set(vals))
+            clusters: list[list[float]] = [[sorted_v[0]]]
+            for v in sorted_v[1:]:
+                if v - clusters[-1][-1] <= tol:
+                    clusters[-1].append(v)
+                else:
+                    clusters.append([v])
+            mapping: dict[float, float] = {}
+            for cl in clusters:
+                avg = sum(cl) / len(cl)
+                for v in cl:
+                    mapping[v] = avg
+            return mapping
+
+        x_edges = [
+            v for h in spec.room_hints.values() for v in (h.norm_x1, h.norm_x2)
+        ]
+        y_edges = [
+            v for h in spec.room_hints.values() for v in (h.norm_y1, h.norm_y2)
+        ]
+        x_align = _align_coords(x_edges)
+        y_align = _align_coords(y_edges)
+
+        rvars: dict[str, _RoomVars] = {}
+        objective_terms: list[cp_model.LinearExpr] = []
+        area_terms: list[cp_model.IntVar] = []
+
+        # 1. Decision variables anchored to normalized sketch boxes
+        for req in spec.rooms:
+            cfg = catalog.get(req.type)
+            is_front_open = req.type in front_open_types
+            x_min = ext_t
+            x_max = plot_w - ext_t
+            y_min = ext_t
+            y_max = plot_l if is_front_open else (plot_l - ext_t)
+
+            x = model.NewIntVar(x_min, x_max, f"sk_x_{req.id}")
+            y = model.NewIntVar(y_min, y_max, f"sk_y_{req.id}")
+
+            min_w, min_l, _ = self.rules_engine.effective_room_bounds(req)
+            if spec.sketch_faithful:
+                req_door_floor = catalog.service_door_width if cfg.requires_access else floor_u
+                low_w = min(min_w, max(floor_u, req_door_floor))
+                low_l = min(min_l, max(floor_u, req_door_floor))
+            else:
+                low_w = min(min_w, min_l)
+                low_l = min(min_w, min_l)
+
+            if req.target_width is not None and req.target_length is not None and not req.allow_dimension_flex:
+                w = model.NewIntVar(req.target_width, req.target_width, f"sk_w_{req.id}")
+                l = model.NewIntVar(req.target_length, req.target_length, f"sk_l_{req.id}")
+            else:
+                w = model.NewIntVar(min(low_w, x_max - x_min), max(1, x_max - x_min), f"sk_w_{req.id}")
+                l = model.NewIntVar(min(low_l, y_max - y_min), max(1, y_max - y_min), f"sk_l_{req.id}")
+
+            model.Add(x + w <= x_max)
+            model.Add(y + l <= y_max)
+            rvars[req.id] = _RoomVars(x=x, y=y, w=w, l=l, rot=None)
+
+            hint = spec.room_hints.get(req.id)
+            if hint is not None:
+                hx1 = x_align.get(hint.norm_x1, hint.norm_x1)
+                hx2 = x_align.get(hint.norm_x2, hint.norm_x2)
+                hy1 = y_align.get(hint.norm_y1, hint.norm_y1)
+                hy2 = y_align.get(hint.norm_y2, hint.norm_y2)
+                tx1 = _snap(ext_t + hx1 * inner_w, x_min, x_max - low_w)
+                tx2 = _snap(ext_t + hx2 * inner_w, x_min + low_w, x_max)
+                ty1 = _snap(ext_t + hy1 * (plot_l - 2 * ext_t), y_min, y_max - low_l)
+                if is_front_open and hy2 >= 0.92:
+                    ty2 = plot_l
+                else:
+                    ty2 = _snap(ext_t + hy2 * (plot_l - 2 * ext_t), y_min + low_l, y_max)
+
+                if tx2 <= tx1:
+                    tx2 = min(x_max, tx1 + low_w)
+                if ty2 <= ty1:
+                    ty2 = min(y_max, ty1 + low_l)
+
+                dx1 = model.NewIntVar(0, plot_w, f"sk_dx1_{req.id}")
+                dx2 = model.NewIntVar(0, plot_w, f"sk_dx2_{req.id}")
+                dy1 = model.NewIntVar(0, plot_l, f"sk_dy1_{req.id}")
+                dy2 = model.NewIntVar(0, plot_l, f"sk_dy2_{req.id}")
+                model.AddAbsEquality(dx1, x - tx1)
+                model.AddAbsEquality(dx2, (x + w) - tx2)
+                model.AddAbsEquality(dy1, y - ty1)
+                model.AddAbsEquality(dy2, (y + l) - ty2)
+                objective_terms.append((dx1 + dx2 + dy1 + dy2) * 14)
+
+                if hint.norm_x1 <= 0.06:
+                    fl_l = model.NewBoolVar(f"sk_fll_{req.id}")
+                    model.Add(x == ext_t).OnlyEnforceIf(fl_l)
+                    objective_terms.append(fl_l.Not() * 450)
+                if hint.norm_x2 >= 0.94:
+                    fl_r = model.NewBoolVar(f"sk_flr_{req.id}")
+                    model.Add(x + w == plot_w - ext_t).OnlyEnforceIf(fl_r)
+                    objective_terms.append(fl_r.Not() * 450)
+                if hint.norm_y1 <= 0.06:
+                    fl_t = model.NewBoolVar(f"sk_flt_{req.id}")
+                    model.Add(y == ext_t).OnlyEnforceIf(fl_t)
+                    objective_terms.append(fl_t.Not() * 450)
+                if hint.norm_y2 >= 0.92:
+                    fl_b = model.NewBoolVar(f"sk_flb_{req.id}")
+                    target_front_y = plot_l if is_front_open else (plot_l - ext_t)
+                    model.Add(y + l == target_front_y).OnlyEnforceIf(fl_b)
+                    objective_terms.append(fl_b.Not() * 550)
+
+            if spec.sketch_faithful and (low_w < min_w or low_l < min_l):
+                sw = model.NewBoolVar(f"sk_cmw_{req.id}")
+                sl = model.NewBoolVar(f"sk_cml_{req.id}")
+                model.Add(w >= min(min_w, x_max - x_min)).OnlyEnforceIf(sw)
+                model.Add(l >= min(min_l, y_max - y_min)).OnlyEnforceIf(sl)
+                objective_terms.append(sw.Not() * 80)
+                objective_terms.append(sl.Not() * 80)
+
+            area_var = model.NewIntVar(0, inner_w * plot_l, f"sk_area_{req.id}")
+            model.AddMultiplicationEquality(area_var, [w, l])
+            area_terms.append(area_var)
+
+        if area_terms:
+            sqft_div = UNITS_PER_FOOT * UNITS_PER_FOOT
+            for idx, av in enumerate(area_terms):
+                sq = model.NewIntVar(0, (inner_w * plot_l) // sqft_div + 1, f"sk_sq_{idx}")
+                model.AddDivisionEquality(sq, av, sqft_div)
+                objective_terms.append(-sq * 6)
+
+        # 2. Pairwise non-overlap + relative order preservation
+        order_lookup: dict[tuple[str, str], set[str]] = {}
+        for ord_rule in spec.spatial_orders:
+            order_lookup.setdefault((ord_rule.source, ord_rule.target), set()).add(ord_rule.relation)
+
+        pair_seps: dict[tuple[str, str], tuple[cp_model.IntVar, cp_model.IntVar, cp_model.IntVar, cp_model.IntVar]] = {}
+        rooms = spec.rooms
+        for i in range(len(rooms)):
+            for j in range(i + 1, len(rooms)):
+                ra, rb = rooms[i], rooms[j]
+                va, vb = rvars[ra.id], rvars[rb.id]
+                b_left = model.NewBoolVar(f"sk_{ra.id}_left_{rb.id}")
+                b_right = model.NewBoolVar(f"sk_{ra.id}_right_{rb.id}")
+                b_above = model.NewBoolVar(f"sk_{ra.id}_above_{rb.id}")
+                b_below = model.NewBoolVar(f"sk_{ra.id}_below_{rb.id}")
+
+                model.Add(va.x + va.w + int_t <= vb.x).OnlyEnforceIf(b_left)
+                model.Add(vb.x + vb.w + int_t <= va.x).OnlyEnforceIf(b_right)
+                model.Add(va.y + va.l + int_t <= vb.y).OnlyEnforceIf(b_above)
+                model.Add(vb.y + vb.l + int_t <= va.y).OnlyEnforceIf(b_below)
+                model.AddBoolOr([b_left, b_right, b_above, b_below])
+
+                pair_seps[(ra.id, rb.id)] = (b_left, b_right, b_above, b_below)
+                pair_seps[(rb.id, ra.id)] = (b_right, b_left, b_below, b_above)
+
+                if "left_of" in order_lookup.get((ra.id, rb.id), set()):
+                    objective_terms.append(b_left.Not() * 50000)
+                if "left_of" in order_lookup.get((rb.id, ra.id), set()):
+                    objective_terms.append(b_right.Not() * 50000)
+                if "above" in order_lookup.get((ra.id, rb.id), set()):
+                    objective_terms.append(b_above.Not() * 50000)
+                if "above" in order_lookup.get((rb.id, ra.id), set()):
+                    objective_terms.append(b_below.Not() * 50000)
+
+        # 3. Enforce physical wall contact for walkable relationships + ventilation links
+        min_door_span = min(catalog.service_door_width, catalog.openings.min_opening_span + 36)
+        enforced_touch_pairs: set[tuple[str, str]] = set()
+        for idx, rel in enumerate(topology.relationships):
+            if rel.source not in rvars or rel.target not in rvars:
+                continue
+            key = tuple(sorted((rel.source, rel.target)))
+            if key in enforced_touch_pairs:
+                continue
+            va, vb = rvars[rel.source], rvars[rel.target]
+            seps = pair_seps.get((rel.source, rel.target))
+            if rel.relationship in WALKABLE_RELATIONSHIPS and rel.mandatory:
+                enforced_touch_pairs.add(key)
+                ind = model.NewConstant(1)
+                span = rel.min_opening_width or min_door_span
+                LayoutSolver._add_touch_disjunction(
+                    model,
+                    va,
+                    vb,
+                    prefix=f"sk_rel_{idx}",
+                    gap=int_t,
+                    min_span=span,
+                    plot_w=plot_w,
+                    plot_l=plot_l,
+                    indicator=ind,
+                    sep_literals=seps,
+                )
+            elif rel.relationship == RelationshipType.VENTILATION_CONNECTION:
+                enforced_touch_pairs.add(key)
+                ind = model.NewBoolVar(f"sk_vent_{idx}")
+                LayoutSolver._add_touch_disjunction(
+                    model,
+                    va,
+                    vb,
+                    prefix=f"sk_vent_{idx}",
+                    gap=int_t,
+                    min_span=scfg.min_ventilation_overlap_units,
+                    plot_w=plot_w,
+                    plot_l=plot_l,
+                    indicator=ind,
+                    sep_literals=seps,
+                )
+                objective_terms.append(ind.Not() * 1200)
+
+        if objective_terms:
+            model.Minimize(sum(objective_terms))
+
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = self.timeout_seconds
+        solver.parameters.num_search_workers = scfg.num_search_workers
+        solver.parameters.random_seed = scfg.random_seed
+
+        status = solver.Solve(model)
+        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            raise SolverError(
+                f"Could not rectify sketch layout inside {format_imperial(plot_w, compact=True)} × "
+                f"{format_imperial(plot_l, compact=True)} while preserving room contacts. (status={solver.StatusName(status)})",
+                code="SKETCH_RECTIFY_INFEASIBLE",
+            )
+
+        solved_rooms: list[SolvedRoom] = []
+        staircases: list[StaircaseSpec] = []
+        tread_units = catalog.style.stair_tread_units
+        for req in spec.rooms:
+            rv = rvars[req.id]
+            rx = int(solver.Value(rv.x))
+            ry = int(solver.Value(rv.y))
+            rw = int(solver.Value(rv.w))
+            rl = int(solver.Value(rv.l))
+            cfg = catalog.get(req.type)
+            label_name = req.label or cfg.label_prefix or req.type.value.upper()
+            full_label = f"{label_name}\n{format_dimension_pair(rw, rl)}"
+            _, pref_zones = self.rules_engine.effective_zones(req)
+            solved_rooms.append(
+                SolvedRoom(
+                    id=req.id,
+                    type=req.type,
+                    category=cfg.category,
+                    label=full_label,
+                    x=rx,
+                    y=ry,
+                    width=rw,
+                    length=rl,
+                    zones=pref_zones,
+                )
+            )
+            if req.type == RoomType.STAIRCASE:
+                staircases.append(StaircaseSpec(room_id=req.id, tread_units=tread_units))
+
+        meta: dict[str, Any] = {"solver_status": solver.StatusName(status), "from_sketch": True}
+        if spec.gate_hint_x is not None:
+            meta["gate_hint_x"] = spec.gate_hint_x
+
+        layout = SolvedLayout(
+            plot_width=plot_w,
+            plot_length=plot_l,
+            external_wall_thickness=ext_t,
+            internal_wall_thickness=int_t,
+            open_sides=list(spec.open_sides),
+            floor=spec.floor,
+            title=spec.title,
+            rooms=solved_rooms,
+            relationships=topology.relationships,
+            staircases=staircases,
+            metadata=meta,
+        )
+        return shape_layout_voids(spec, layout, self.rules_engine, allow_dim_relax=True)

@@ -20,6 +20,7 @@ from src.core.models import (
     RelationshipType,
     RoomRect,
     RoomType,
+    SketchPlotSpec,
     SolvedLayout,
     SolvedRoom,
     StaircaseSpec,
@@ -36,7 +37,7 @@ from src.core.models import (
     validate_layout_gate,
 )
 from src.core.rules import ArchitecturalRulesEngine
-from src.core.solver import LayoutSolver, TopologyBuilder, TopologyPlan
+from src.core.solver import LayoutSolver, SketchRectifierSolver, TopologyBuilder, TopologyPlan
 
 
 def select_main_gate_span_units(
@@ -76,7 +77,17 @@ def select_main_gate_span_units(
     max_w_u = int(round(st.main_gate_max_width_inches * UNITS_PER_INCH))
     min_w_u = int(round(st.main_gate_min_width_inches * UNITS_PER_INCH))
     gate_w_u = min(max_w_u, max(min(inner_u, min_w_u), inner_u))
-    mid_x_u = (gate_room.x + gate_room.x2) // 2
+    gate_hint_x = layout.metadata.get("gate_hint_x") if isinstance(layout.metadata, dict) else None
+    if isinstance(gate_hint_x, (int, float)) and 0.0 <= float(gate_hint_x) <= 1.0:
+        hint_x_u = int(round(float(gate_hint_x) * layout.plot_width))
+        min_mid = gate_room.x + pillar_u + gate_w_u // 2
+        max_mid = gate_room.x2 - pillar_u - gate_w_u // 2
+        if min_mid <= max_mid:
+            mid_x_u = max(min_mid, min(max_mid, hint_x_u))
+        else:
+            mid_x_u = (gate_room.x + gate_room.x2) // 2
+    else:
+        mid_x_u = (gate_room.x + gate_room.x2) // 2
     gx1_u = mid_x_u - gate_w_u // 2
     gx2_u = gx1_u + gate_w_u
     return gate_room, gx1_u, gx2_u, gate_w_u, pillar_u
@@ -2160,6 +2171,7 @@ class FloorPlanPipeline:
         style = self.rules_engine.catalog.style
         self.topology_builder = TopologyBuilder(self.rules_engine)
         self.solver = LayoutSolver(self.rules_engine, timeout_seconds=timeout_seconds)
+        self.sketch_solver = SketchRectifierSolver(self.rules_engine, timeout_seconds=timeout_seconds)
         self.geometry_builder = GeometryBuilder(self.rules_engine)
         self.svg_renderer = SVGRenderer(style=style)
         self.dxf_renderer = DXFRenderer(style=style)
@@ -2180,8 +2192,11 @@ class FloorPlanPipeline:
         if not topo_report.is_valid:
             raise ValidationGateError("Topology", topo_report)
 
-        # Stage 4: OR-Tools Layout Solver
-        layout = self.solver.solve(spec, topology)
+        # Stage 4: OR-Tools Layout Solver (or Sketch Rectifier when SketchPlotSpec)
+        if isinstance(spec, SketchPlotSpec):
+            layout = self.sketch_solver.solve(spec, topology)
+        else:
+            layout = self.solver.solve(spec, topology)
 
         # Stage 5: Layout Validation Gate
         layout_report = validate_layout_gate(spec, layout, self.rules_engine)

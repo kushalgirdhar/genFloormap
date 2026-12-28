@@ -16,9 +16,15 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from src.core.cad_render import FloorPlanPipeline
-from src.core.models import ValidationGateError, format_imperial, units_to_inches, units_to_sqft
-from src.core.rules import ArchitecturalRulesEngine, RoomCatalog, build_spec_from_prompt
+from src.core.models import SketchDraft, ValidationGateError, format_imperial, units_to_inches, units_to_sqft
+from src.core.rules import (
+    ArchitecturalRulesEngine,
+    RoomCatalog,
+    build_spec_from_prompt,
+    build_spec_from_sketch_draft,
+)
 from src.core.solver import SolverError
+from src.sketch.sketch_vision import extract_sketch_draft
 
 
 _SINGLE_DIM = (
@@ -72,6 +78,31 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="input_text",
         default=None,
         help="Combined plot dimensions and rooms, e.g. \"20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch\"",
+    )
+    parser.add_argument(
+        "--sketch",
+        dest="sketch_path",
+        default=None,
+        help="Path to a handwritten floor-plan photo/image to convert into CAD output",
+    )
+    parser.add_argument(
+        "--plot",
+        dest="plot_override",
+        default=None,
+        help="Optional plot dimensions override (e.g. '30x50') when using --sketch",
+    )
+    parser.add_argument(
+        "--sketch-front",
+        dest="sketch_front",
+        choices=["auto", "bottom", "top", "left", "right"],
+        default="auto",
+        help="Which edge of the sketch photo is FRONT (default: auto from FRONT label or Porch)",
+    )
+    parser.add_argument(
+        "--save-draft",
+        dest="save_draft",
+        default=None,
+        help="Optional path to save intermediate extracted SketchDraft JSON",
     )
     parser.add_argument(
         "--output",
@@ -144,29 +175,65 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     raw_input = (args.input_text or "").strip()
+    raw_sketch = (args.sketch_path or "").strip()
     raw_output = (args.output_path or "").strip()
 
-    if not raw_input or not raw_output:
+    if (not raw_input and not raw_sketch) or not raw_output:
         return _emit_error(
             "ArgumentError",
-            "Provide both --input and --output, e.g.: "
-            "python genFloormap.py --input \"20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch\" --output \"/path/to/save_folder\"",
+            "Provide (--input or --sketch) and --output, e.g.: "
+            "python genFloormap.py --input \"20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch\" --output \"/path/to/save_folder\" "
+            "or python genFloormap.py --sketch sketch.jpg --output \"/path/to/save_folder\"",
         )
 
+    draft_info: SketchDraft | None = None
     try:
-        plot_str, rooms_str = _split_input_text(raw_input)
-        out_dir, stem = _resolve_output_target(raw_output, plot_str, args.name)
-        out_dir.mkdir(parents=True, exist_ok=True)
         catalog = RoomCatalog.from_file(args.config) if args.config else RoomCatalog.from_file()
         engine = ArchitecturalRulesEngine(catalog=catalog)
-        spec = build_spec_from_prompt(
-            plot_str,
-            rooms_str,
-            open_sides=args.open_sides,
-            title=args.title,
-            spec_id=stem,
-            catalog=catalog,
-        )
+
+        if raw_sketch:
+            sketch_file = Path(raw_sketch).expanduser()
+            if not sketch_file.is_file():
+                raise FileNotFoundError(f"Sketch image not found: {sketch_file}")
+            plot_ovr = (args.plot_override or raw_input or "").strip() or None
+            open_ovr = args.open_sides if "--open-sides" in (argv or sys.argv[1:]) else None
+            front_ovr = None if args.sketch_front == "auto" else args.sketch_front
+            draft_info, _overlay = extract_sketch_draft(
+                sketch_file,
+                catalog=catalog,
+                plot_override=plot_ovr,
+                open_sides_override=open_ovr,
+                front_edge_override=front_ovr,  # type: ignore[arg-type]
+            )
+            if args.save_draft:
+                draft_path = Path(args.save_draft).expanduser()
+                draft_path.parent.mkdir(parents=True, exist_ok=True)
+                draft_path.write_text(draft_info.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+            out_dir, stem = _resolve_output_target(raw_output, draft_info.plot_text, args.name)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            spec = build_spec_from_sketch_draft(
+                draft_info,
+                plot_override=plot_ovr,
+                open_sides_override=open_ovr,
+                front_edge_override=args.sketch_front,  # type: ignore[arg-type]
+                title=args.title,
+                spec_id=stem,
+                catalog=catalog,
+            )
+        else:
+            plot_str, rooms_str = _split_input_text(raw_input)
+            out_dir, stem = _resolve_output_target(raw_output, plot_str, args.name)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            spec = build_spec_from_prompt(
+                plot_str,
+                rooms_str,
+                open_sides=args.open_sides,
+                title=args.title,
+                spec_id=stem,
+                catalog=catalog,
+            )
+
         pipeline = FloorPlanPipeline(rules_engine=engine, timeout_seconds=args.timeout)
         result = pipeline.run(spec)
         exported = pipeline.export_all(
@@ -207,8 +274,11 @@ def main(argv: list[str] | None = None) -> int:
             "doors": len(result.artifacts.model.doors),
             "windows": len(result.artifacts.model.windows),
         },
-        "warnings": result.warnings,
+        "warnings": (list(draft_info.warnings) if draft_info else []) + result.warnings,
     }
+    if draft_info is not None:
+        payload["from_sketch"] = True
+        payload["ocr_diagnostics"] = draft_info.diagnostics
 
     json_text = json.dumps(payload, indent=2, ensure_ascii=False)
     json_path.write_text(json_text + "\n", encoding="utf-8")

@@ -502,6 +502,78 @@ class StyleConfig(BaseModel):
     footer_gate_clearance_inches: float = 28.0
 
 
+class SketchConfig(BaseModel):
+    paddle_confidence_threshold: float = 0.85
+    paddle_lang: str = "en"
+    fuzzy_alias_cutoff: int = 75
+    working_max_dim_px: int = 2048
+    margin_pad_ratio: float = 0.16
+    snap_units: int = 6
+    min_room_area_ratio: float = 0.012
+    sketch_min_room_floor_units: int = 48
+    l_shape_area_ratio_threshold: float = 0.78
+    min_wall_contact_ratio: float = 0.12
+
+
+class SketchNormRect(BaseModel):
+    """Normalized [0..1] rectangle inside a rectified sketch plot."""
+
+    x1: float = Field(ge=0.0, le=1.0)
+    y1: float = Field(ge=0.0, le=1.0)
+    x2: float = Field(ge=0.0, le=1.0)
+    y2: float = Field(ge=0.0, le=1.0)
+
+
+class SketchRoomHint(BaseModel):
+    """Extracted room region and OCR metadata from a handwritten floor-plan sketch."""
+
+    id: str
+    type: RoomType
+    label: str
+    norm_x1: float = Field(ge=0.0, le=1.0)
+    norm_y1: float = Field(ge=0.0, le=1.0)
+    norm_x2: float = Field(ge=0.0, le=1.0)
+    norm_y2: float = Field(ge=0.0, le=1.0)
+    norm_rects: list[SketchNormRect] = Field(default_factory=list)
+    target_width: int | None = None
+    target_length: int | None = None
+    ocr_text: str = ""
+    ocr_engine: Literal["paddle", "manual", "fallback"] = "manual"
+    confidence: float = 1.0
+    touches_sides: list[PlotSide] = Field(default_factory=list)
+
+
+class SketchSpatialOrder(BaseModel):
+    """Relative geometric ordering extracted from the sketch."""
+
+    source: str
+    target: str
+    relation: Literal["left_of", "above"]
+
+
+class SketchTouchingPair(BaseModel):
+    """Shared wall contact detected between two segmented sketch rooms."""
+
+    room_a: str
+    room_b: str
+    axis: Literal["horizontal", "vertical"]
+    contact_ratio: float = 0.0
+
+
+class SketchDraft(BaseModel):
+    """Intermediate user-editable sketch extraction payload prior to CAD rectification."""
+
+    plot_text: str = "30x50"
+    open_sides: list[PlotSide] = Field(default_factory=lambda: [PlotSide.FRONT])
+    front_edge_detected: Literal["top", "bottom", "left", "right"] = "bottom"
+    gate_hint_x: float | None = None
+    rooms: list[SketchRoomHint] = Field(default_factory=list)
+    spatial_orders: list[SketchSpatialOrder] = Field(default_factory=list)
+    touching_pairs: list[SketchTouchingPair] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
+
+
 class RoomRequirement(BaseModel):
     id: str
     type: RoomType
@@ -555,6 +627,16 @@ class PlotSpec(BaseModel):
         if len(ids) != len(set(ids)):
             raise ValueError("Room IDs in PlotSpec must be unique.")
         return self
+
+
+class SketchPlotSpec(PlotSpec):
+    """PlotSpec enriched with normalized room coordinates & topology from a handwritten sketch."""
+
+    room_hints: dict[str, SketchRoomHint] = Field(default_factory=dict)
+    spatial_orders: list[SketchSpatialOrder] = Field(default_factory=list)
+    touching_pairs: list[SketchTouchingPair] = Field(default_factory=list)
+    gate_hint_x: float | None = None
+    sketch_faithful: bool = True
 
 
 class RoomRect(BaseModel):
