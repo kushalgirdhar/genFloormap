@@ -16,7 +16,14 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from src.core.cad_render import FloorPlanPipeline
-from src.core.models import SketchDraft, ValidationGateError, format_imperial, units_to_inches, units_to_sqft
+from src.core.models import (
+    SketchDraft,
+    ValidationGateError,
+    format_imperial,
+    room_to_payload,
+    units_to_inches,
+    units_to_sqft,
+)
 from src.core.rules import (
     ArchitecturalRulesEngine,
     RoomCatalog,
@@ -135,30 +142,6 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _room_payload(room: Any) -> dict[str, Any]:
-    area_sqft = sum(units_to_sqft(rc.width, rc.length) for rc in room.all_rects)
-    return {
-        "id": room.id,
-        "type": room.type.value,
-        "category": room.category.value,
-        "label": room.label.replace("\n", " "),
-        "x_inches": round(units_to_inches(room.x), 2),
-        "y_inches": round(units_to_inches(room.y), 2),
-        "width_inches": round(units_to_inches(room.width), 2),
-        "length_inches": round(units_to_inches(room.length), 2),
-        "area_sqft": round(area_sqft, 2),
-        "rects": [
-            {
-                "x_inches": round(units_to_inches(rc.x), 2),
-                "y_inches": round(units_to_inches(rc.y), 2),
-                "width_inches": round(units_to_inches(rc.width), 2),
-                "length_inches": round(units_to_inches(rc.length), 2),
-            }
-            for rc in room.all_rects
-        ],
-    }
-
-
 def _emit_error(error_type: str, message: str, issues: list[dict[str, Any]] | None = None) -> int:
     payload = {
         "ok": False,
@@ -267,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
         "open_sides": [s.value for s in result.layout.open_sides],
         "output_dir": str(out_dir),
         "files": files_map,
-        "rooms": [_room_payload(r) for r in result.layout.rooms],
+        "rooms": [room_to_payload(r) for r in result.layout.rooms],
         "counts": {
             "rooms": len(result.layout.rooms),
             "walls": len(result.artifacts.model.walls),

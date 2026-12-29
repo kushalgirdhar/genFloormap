@@ -184,21 +184,34 @@ class RoomCatalog:
         compact_map = {re.sub(r"[.\s]+", "", rule.alias): rule for rule in self.aliases}
         compact_query = re.sub(r"[.\s]+", "", cleaned)
 
+        # Reject fuzzy matching on <3 char fragments (e.g. "he", "SH") or generic standalone nouns ("room")
+        if len(compact_query) < 3 or compact_query in {"room", "rooms"}:
+            raise ValueError(f"OCR token {raw_name!r} too short or too ambiguous for fuzzy matching.")
+
         best_alias: str | None = None
         best_score = 0.0
 
         try:
             from rapidfuzz import fuzz, process
 
-            match = process.extractOne(cleaned, alias_strings, scorer=fuzz.WRatio, score_cutoff=cutoff)
-            if match is not None:
-                best_alias, best_score = str(match[0]), float(match[1])
-            compact_match = process.extractOne(
-                compact_query, list(compact_map.keys()), scorer=fuzz.WRatio, score_cutoff=cutoff
-            )
-            if compact_match is not None and float(compact_match[1]) > best_score:
-                best_alias = compact_map[str(compact_match[0])].alias
-                best_score = float(compact_match[1])
+            def _len_ok(q: str, a: str) -> bool:
+                cq, ca = re.sub(r"[.\s]+", "", q), re.sub(r"[.\s]+", "", a)
+                return min(len(cq), len(ca)) >= 0.6 * max(len(cq), len(ca))
+
+            eligible = [a for a in alias_strings if _len_ok(cleaned, a)]
+            if eligible:
+                match = process.extractOne(cleaned, eligible, scorer=fuzz.WRatio, score_cutoff=cutoff)
+                if match is not None:
+                    best_alias, best_score = str(match[0]), float(match[1])
+
+            eligible_compact = [k for k in compact_map if _len_ok(compact_query, k)]
+            if eligible_compact:
+                compact_match = process.extractOne(
+                    compact_query, eligible_compact, scorer=fuzz.WRatio, score_cutoff=cutoff
+                )
+                if compact_match is not None and float(compact_match[1]) > best_score:
+                    best_alias = compact_map[str(compact_match[0])].alias
+                    best_score = float(compact_match[1])
         except ImportError:
             matches = difflib.get_close_matches(cleaned, alias_strings, n=1, cutoff=cutoff / 100.0)
             if matches:
@@ -1178,6 +1191,30 @@ def _rotate_norm_coords(
     )
 
 
+def compute_spatial_orders(
+    hints: list[SketchRoomHint],
+    tol_ord: float = 0.05,
+) -> list[SketchSpatialOrder]:
+    """Derive pairwise relative ordering (left_of / above) from normalized room hints."""
+    orders: list[SketchSpatialOrder] = []
+    for i in range(len(hints)):
+        for j in range(i + 1, len(hints)):
+            ha, hb = hints[i], hints[j]
+            v_ov = min(ha.norm_y2, hb.norm_y2) - max(ha.norm_y1, hb.norm_y1)
+            h_ov = min(ha.norm_x2, hb.norm_x2) - max(ha.norm_x1, hb.norm_x1)
+            if v_ov > 0.04:
+                if ha.norm_x2 <= hb.norm_x1 + tol_ord:
+                    orders.append(SketchSpatialOrder(source=ha.id, target=hb.id, relation="left_of"))
+                elif hb.norm_x2 <= ha.norm_x1 + tol_ord:
+                    orders.append(SketchSpatialOrder(source=hb.id, target=ha.id, relation="left_of"))
+            if h_ov > 0.04:
+                if ha.norm_y2 <= hb.norm_y1 + tol_ord:
+                    orders.append(SketchSpatialOrder(source=ha.id, target=hb.id, relation="above"))
+                elif hb.norm_y2 <= ha.norm_y1 + tol_ord:
+                    orders.append(SketchSpatialOrder(source=hb.id, target=ha.id, relation="above"))
+    return orders
+
+
 def reorient_sketch_draft(
     draft: SketchDraft,
     front_edge: Literal["top", "bottom", "left", "right"],
@@ -1221,24 +1258,7 @@ def reorient_sketch_draft(
             )
         )
 
-    # Recompute spatial orders from rotated room boxes
-    new_orders: list[SketchSpatialOrder] = []
-    tol_ord = 0.05
-    for i in range(len(rotated_rooms)):
-        for j in range(i + 1, len(rotated_rooms)):
-            ha, hb = rotated_rooms[i], rotated_rooms[j]
-            v_ov = min(ha.norm_y2, hb.norm_y2) - max(ha.norm_y1, hb.norm_y1)
-            h_ov = min(ha.norm_x2, hb.norm_x2) - max(ha.norm_x1, hb.norm_x1)
-            if v_ov > 0.04:
-                if ha.norm_x2 <= hb.norm_x1 + tol_ord:
-                    new_orders.append(SketchSpatialOrder(source=ha.id, target=hb.id, relation="left_of"))
-                elif hb.norm_x2 <= ha.norm_x1 + tol_ord:
-                    new_orders.append(SketchSpatialOrder(source=hb.id, target=ha.id, relation="left_of"))
-            if h_ov > 0.04:
-                if ha.norm_y2 <= hb.norm_y1 + tol_ord:
-                    new_orders.append(SketchSpatialOrder(source=ha.id, target=hb.id, relation="above"))
-                elif hb.norm_y2 <= ha.norm_y1 + tol_ord:
-                    new_orders.append(SketchSpatialOrder(source=hb.id, target=ha.id, relation="above"))
+    new_orders = compute_spatial_orders(rotated_rooms)
 
     flip_axis = front_edge in ("left", "right")
     new_touching = [

@@ -505,10 +505,18 @@ class StyleConfig(BaseModel):
 class SketchConfig(BaseModel):
     paddle_confidence_threshold: float = 0.85
     paddle_lang: str = "en"
+    paddle_ocr_version: str | None = None
+    paddle_det_model_name: str | None = "PP-OCRv4_mobile_det"
+    paddle_rec_model_name: str | None = "en_PP-OCRv5_mobile_rec"
+    paddle_det_limit_side_len: int = 960
+    paddle_use_textline_orientation: bool = True
+    ocr_max_dim_px: int = 1024
     fuzzy_alias_cutoff: int = 75
     working_max_dim_px: int = 2048
     margin_pad_ratio: float = 0.16
     snap_units: int = 6
+    sketch_solver_timeout_seconds: float = 3.0
+    sketch_solver_relative_gap: float = 0.015
     min_room_area_ratio: float = 0.012
     sketch_min_room_floor_units: int = 48
     l_shape_area_ratio_threshold: float = 0.78
@@ -1004,3 +1012,28 @@ def validate_geometry_gate(
     if not report.is_valid:
         raise ValidationGateError("Geometry", report)
     return report
+
+
+def room_to_payload(room: SolvedRoom) -> dict[str, Any]:
+    """Serialize a SolvedRoom into genFloormap's standard JSON room payload."""
+    area_sqft = sum(units_to_sqft(rc.width, rc.length) for rc in room.all_rects)
+    return {
+        "id": room.id,
+        "type": room.type.value,
+        "category": room.category.value,
+        "label": room.label.replace("\n", " "),
+        "x_inches": round(units_to_inches(room.x), 2),
+        "y_inches": round(units_to_inches(room.y), 2),
+        "width_inches": round(units_to_inches(room.width), 2),
+        "length_inches": round(units_to_inches(room.length), 2),
+        "area_sqft": round(area_sqft, 2),
+        "rects": [
+            {
+                "x_inches": round(units_to_inches(rc.x), 2),
+                "y_inches": round(units_to_inches(rc.y), 2),
+                "width_inches": round(units_to_inches(rc.width), 2),
+                "length_inches": round(units_to_inches(rc.length), 2),
+            }
+            for rc in room.all_rects
+        ],
+    }

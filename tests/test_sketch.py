@@ -56,6 +56,9 @@ class TestSketchOCRAndAliases(unittest.TestCase):
             rtype, _label, score = self.catalog.fuzzy_resolve_room_alias(raw)
             self.assertEqual(rtype, expected, msg=f"Failed alias for {raw}")
             self.assertGreaterEqual(score, 75.0)
+        for noise in ("he", "SH", "a", "x", "Room", "rooms"):
+            with self.assertRaises(ValueError):
+                self.catalog.fuzzy_resolve_room_alias(noise)
 
     def test_plot_and_side_token_parsers(self) -> None:
         self.assertEqual(parse_plot_dim_token("30x50"), "30x50")
@@ -91,15 +94,48 @@ class TestSketchOCRAndAliases(unittest.TestCase):
         ocr = SketchOCR(catalog=self.catalog)
         with (
             patch.object(ocr, "_run_paddle_raw", return_value=fake_boxes),
-            patch.object(ocr, "_run_paddle_crop", side_effect=[("PORSH", 0.89), ("18907", 0.4), ("LOBBY", 0.94)]) as crop_mock,
+            patch.object(
+                ocr,
+                "_run_paddle_crop",
+                side_effect=[("PORSH", 0.89), ("junk", 0.3), ("18907", 0.4), ("LOBBY", 0.94)],
+            ) as crop_mock,
         ):
             tokens = ocr.recognize_image(img)
-            self.assertEqual(crop_mock.call_count, 3)
-            self.assertEqual(ocr.diagnostics["rotated_retries"], 3)
+            self.assertEqual(crop_mock.call_count, 4)
+            self.assertEqual(ocr.diagnostics["rotated_retries"], 4)
             self.assertEqual(tokens[0].raw_text, "KITCHEN")
             self.assertEqual(tokens[1].raw_text, "PORSH")
             self.assertEqual(tokens[2].raw_text, "LOBBY")
             self.assertEqual(tokens[2].angle, 270)
+
+    def test_ocr_rescaling_and_singleton_cache(self) -> None:
+        # 2048px image is scaled down to ocr_max_dim_px=1024 (factor 0.5), boxes must scale back x2
+        big_img = np.full((2048, 1024, 3), 255, dtype=np.uint8)
+        ocr = SketchOCR(catalog=self.catalog)
+        scaled_box = [([(100, 100), (200, 100), (200, 130), (100, 130)], "PORCH", 0.95)]
+        with patch.object(ocr, "_run_paddle_raw", return_value=scaled_box) as raw_mock:
+            tokens = ocr.recognize_image(big_img)
+            called_shape = raw_mock.call_args[0][0].shape
+            self.assertEqual(max(called_shape[:2]), self.catalog.sketch_config.ocr_max_dim_px)
+            self.assertAlmostEqual(tokens[0].x1, 200.0, delta=1.5)
+            self.assertAlmostEqual(tokens[0].x2, 400.0, delta=1.5)
+
+        # Verify _PADDLE_CACHE reuses engine across SketchOCR instances
+        from src.sketch import sketch_ocr as so_mod
+
+        fake_engine = object()
+        key = (
+            self.catalog.sketch_config.paddle_lang,
+            self.catalog.sketch_config.paddle_ocr_version,
+            self.catalog.sketch_config.paddle_det_model_name,
+            self.catalog.sketch_config.paddle_rec_model_name,
+            self.catalog.sketch_config.paddle_det_limit_side_len,
+            self.catalog.sketch_config.paddle_use_textline_orientation,
+        )
+        with patch.dict(so_mod._PADDLE_CACHE, {key: (fake_engine, "v3")}, clear=False):
+            ocr2 = SketchOCR(catalog=self.catalog)
+            self.assertIs(ocr2._ensure_paddle(), fake_engine)
+            self.assertTrue(ocr2.diagnostics["paddle_cache_hit"])
 
 
 class TestSketchRectificationAndPipeline(unittest.TestCase):
@@ -311,6 +347,56 @@ class TestSketchRectificationAndPipeline(unittest.TestCase):
         rm_side = {r.id: r for r in res_side.layout.rooms}
         self.assertEqual(rm_side["living_room"].y2, res_side.layout.plot_length - res_side.layout.external_wall_thickness)
         self.assertIn("MAIN GATE", res_side.svg_drawing.as_svg())
+
+    def test_cursive_layout_convergence_without_distortion(self) -> None:
+        from src.core.rules import compute_spatial_orders
+
+        hints = [
+            SketchRoomHint(id="kitchen", type=RoomType.KITCHEN, label="KITCHEN", norm_x1=0.007, norm_y1=0.004, norm_x2=0.424, norm_y2=0.408),
+            SketchRoomHint(id="staircase", type=RoomType.STAIRCASE, label="STAIRCASE", norm_x1=0.408, norm_y1=0.007, norm_x2=0.667, norm_y2=0.281),
+            SketchRoomHint(id="toilet", type=RoomType.TOILET, label="TOILET", norm_x1=0.667, norm_y1=0.012, norm_x2=0.993, norm_y2=0.324),
+            SketchRoomHint(id="lobby", type=RoomType.LOBBY, label="LOBBY", norm_x1=0.427, norm_y1=0.284, norm_x2=0.706, norm_y2=0.791),
+            SketchRoomHint(id="ots", type=RoomType.OTS, label="O.T.S.", norm_x1=0.681, norm_y1=0.324, norm_x2=0.993, norm_y2=0.504),
+            SketchRoomHint(id="puja", type=RoomType.PUJA, label="POOJA", norm_x1=0.021, norm_y1=0.373, norm_x2=0.431, norm_y2=0.562),
+            SketchRoomHint(id="bedroom", type=RoomType.BEDROOM, label="BED ROOM", norm_x1=0.692, norm_y1=0.500, norm_x2=0.993, norm_y2=0.790),
+            SketchRoomHint(id="living_room", type=RoomType.LIVING_ROOM, label="LIVING ROOM", norm_x1=0.033, norm_y1=0.549, norm_x2=0.448, norm_y2=0.793),
+            SketchRoomHint(id="porch", type=RoomType.PORCH, label="PORCH", norm_x1=0.012, norm_y1=0.790, norm_x2=0.993, norm_y2=0.996),
+        ]
+        touches = [
+            SketchTouchingPair(room_a="kitchen", room_b="staircase", axis="vertical", contact_ratio=0.29),
+            SketchTouchingPair(room_a="kitchen", room_b="lobby", axis="vertical", contact_ratio=0.15),
+            SketchTouchingPair(room_a="kitchen", room_b="puja", axis="horizontal", contact_ratio=0.45),
+            SketchTouchingPair(room_a="staircase", room_b="toilet", axis="vertical", contact_ratio=0.29),
+            SketchTouchingPair(room_a="staircase", room_b="lobby", axis="horizontal", contact_ratio=0.28),
+            SketchTouchingPair(room_a="toilet", room_b="ots", axis="horizontal", contact_ratio=0.34),
+            SketchTouchingPair(room_a="lobby", room_b="ots", axis="vertical", contact_ratio=0.20),
+            SketchTouchingPair(room_a="lobby", room_b="puja", axis="vertical", contact_ratio=0.18),
+            SketchTouchingPair(room_a="lobby", room_b="bedroom", axis="vertical", contact_ratio=0.32),
+            SketchTouchingPair(room_a="lobby", room_b="living_room", axis="vertical", contact_ratio=0.25),
+            SketchTouchingPair(room_a="lobby", room_b="porch", axis="horizontal", contact_ratio=0.29),
+            SketchTouchingPair(room_a="ots", room_b="bedroom", axis="horizontal", contact_ratio=0.33),
+            SketchTouchingPair(room_a="puja", room_b="living_room", axis="horizontal", contact_ratio=0.44),
+            SketchTouchingPair(room_a="bedroom", room_b="porch", axis="horizontal", contact_ratio=0.31),
+            SketchTouchingPair(room_a="living_room", room_b="porch", axis="horizontal", contact_ratio=0.46),
+        ]
+        draft = SketchDraft(
+            plot_text="30x50",
+            open_sides=[PlotSide.FRONT],
+            rooms=hints,
+            spatial_orders=compute_spatial_orders(hints),
+            touching_pairs=touches,
+        )
+        spec = build_spec_from_sketch_draft(draft, front_edge_override="auto")
+        res = FloorPlanPipeline().run(spec)
+        rm = {r.id: r for r in res.layout.rooms}
+
+        self.assertGreaterEqual(rm["porch"].width, 25 * 24)
+        self.assertGreaterEqual(rm["kitchen"].width, 9 * 24)
+        self.assertGreaterEqual(rm["bedroom"].width, 7 * 24)
+        self.assertGreaterEqual(rm["living_room"].width, 9 * 24)
+        self.assertLess(rm["kitchen"].x2, rm["staircase"].x)
+        self.assertLess(rm["lobby"].x2, rm["bedroom"].x)
+        self.assertIn("MAIN GATE", res.svg_drawing.as_svg())
 
 
 if __name__ == "__main__":

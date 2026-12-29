@@ -25,10 +25,11 @@ if _THIS_DIR not in sys.path:
 
 from src.core.cad_render import DXFRenderer, FloorPlanPipeline, PipelineResult
 from src.core.models import (
+    PlotSpec,
     SketchDraft,
     ValidationGateError,
     format_imperial,
-    units_to_inches,
+    room_to_payload,
     units_to_sqft,
 )
 from src.core.rules import (
@@ -40,7 +41,7 @@ from src.core.rules import (
 from src.core.solver import SolverError
 from src.sketch.sketch_vision import extract_sketch_draft
 
-_MAX_CACHED_PLANS = 24
+_MAX_CACHED_PLANS = 8
 _PLAN_CACHE: OrderedDict[str, tuple[PipelineResult, dict[str, Any]]] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
@@ -70,31 +71,7 @@ def _build_plan_summary(result: PipelineResult, elapsed_sec: float) -> dict[str,
     """Serialize solved layout details in genFloormap's structured JSON format."""
     layout = result.layout
     geom = result.artifacts.model
-    rooms_out: list[dict[str, Any]] = []
-    for room in layout.rooms:
-        area_sqft = sum(units_to_sqft(rc.width, rc.length) for rc in room.all_rects)
-        rooms_out.append(
-            {
-                "id": room.id,
-                "type": room.type.value,
-                "category": room.category.value,
-                "label": room.label.replace("\n", " "),
-                "x_inches": round(units_to_inches(room.x), 2),
-                "y_inches": round(units_to_inches(room.y), 2),
-                "width_inches": round(units_to_inches(room.width), 2),
-                "length_inches": round(units_to_inches(room.length), 2),
-                "area_sqft": round(area_sqft, 2),
-                "rects": [
-                    {
-                        "x_inches": round(units_to_inches(rc.x), 2),
-                        "y_inches": round(units_to_inches(rc.y), 2),
-                        "width_inches": round(units_to_inches(rc.width), 2),
-                        "length_inches": round(units_to_inches(rc.length), 2),
-                    }
-                    for rc in room.all_rects
-                ],
-            }
-        )
+    rooms_out = [room_to_payload(room) for room in layout.rooms]
     fill_pct = round(
         100.0
         * sum(rc.width * rc.length for r in layout.rooms for rc in r.all_rects)
@@ -119,35 +96,22 @@ def _build_plan_summary(result: PipelineResult, elapsed_sec: float) -> dict[str,
     }
 
 
-def generate_studio_plan(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """Run genFloormap pipeline from a Studio UI JSON payload."""
-    plot_dim = str(payload.get("plot", "")).strip()
-    rooms_txt = str(payload.get("rooms", "")).strip()
-    title = str(payload.get("title", "")).strip() or None
-    open_sides = payload.get("open_sides") or ["front"]
-    show_tags = bool(payload.get("show_tags", True))
-    show_outer_dims = bool(payload.get("show_outer_dimensions", False))
-    timeout = payload.get("timeout")
-
-    if not plot_dim or not rooms_txt:
-        return HTTPStatus.BAD_REQUEST, {
-            "ok": False,
-            "error": "Enter both a plot size (e.g. 35x55) and room list.",
-        }
-
+def _execute_studio_spec(
+    spec_builder: Any,
+    *,
+    show_tags: bool,
+    show_outer_dims: bool,
+    timeout: Any,
+    extra_warnings: list[str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Shared execution and error-mapping helper for prompt and sketch Studio endpoints."""
     try:
         t0 = time.monotonic()
         catalog = RoomCatalog.from_file()
         catalog.style.show_outer_dimensions = show_outer_dims
         engine = ArchitecturalRulesEngine(catalog=catalog)
-        spec = build_spec_from_prompt(
-            plot_dim,
-            rooms_txt,
-            open_sides=open_sides,
-            title=title,
-            catalog=catalog,
-        )
-        t_lim = float(timeout) if timeout is not None else catalog.solver_config.timeout_seconds
+        spec: PlotSpec = spec_builder(catalog)
+        t_lim = float(timeout) if timeout is not None else None
         pipeline = FloorPlanPipeline(rules_engine=engine, timeout_seconds=t_lim)
         result = pipeline.run(spec, show_tags=show_tags)
         elapsed = time.monotonic() - t0
@@ -166,10 +130,39 @@ def generate_studio_plan(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     summary = _build_plan_summary(result, elapsed)
+    if extra_warnings:
+        summary["warnings"] = list(extra_warnings) + list(summary.get("warnings", []))
     plan_id = _store_plan(result, summary)
     summary["plan_id"] = plan_id
     summary["svg"] = result.svg_drawing.as_svg()
     return HTTPStatus.OK, summary
+
+
+def generate_studio_plan(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Run genFloormap pipeline from a Studio UI JSON payload."""
+    plot_dim = str(payload.get("plot", "")).strip()
+    rooms_txt = str(payload.get("rooms", "")).strip()
+    title = str(payload.get("title", "")).strip() or None
+    open_sides = payload.get("open_sides") or ["front"]
+
+    if not plot_dim or not rooms_txt:
+        return HTTPStatus.BAD_REQUEST, {
+            "ok": False,
+            "error": "Enter both a plot size (e.g. 35x55) and room list.",
+        }
+
+    return _execute_studio_spec(
+        lambda catalog: build_spec_from_prompt(
+            plot_dim,
+            rooms_txt,
+            open_sides=open_sides,
+            title=title,
+            catalog=catalog,
+        ),
+        show_tags=bool(payload.get("show_tags", True)),
+        show_outer_dims=bool(payload.get("show_outer_dimensions", False)),
+        timeout=payload.get("timeout"),
+    )
 
 
 def extract_studio_sketch(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -218,46 +211,24 @@ def generate_studio_from_sketch(payload: dict[str, Any]) -> tuple[int, dict[str,
     front_edge_ovr = str(payload.get("front_edge_override", "auto")).strip().lower()
     if front_edge_ovr not in ("auto", "top", "bottom", "left", "right"):
         front_edge_ovr = "auto"
-    show_tags = bool(payload.get("show_tags", True))
-    show_outer_dims = bool(payload.get("show_outer_dimensions", False))
-    timeout = payload.get("timeout")
 
     try:
-        t0 = time.monotonic()
         draft = SketchDraft(**raw_draft)
-        catalog = RoomCatalog.from_file()
-        catalog.style.show_outer_dimensions = show_outer_dims
-        engine = ArchitecturalRulesEngine(catalog=catalog)
-        spec = build_spec_from_sketch_draft(
+    except ValueError as exc:
+        return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "error": str(exc)}
+
+    return _execute_studio_spec(
+        lambda catalog: build_spec_from_sketch_draft(
             draft,
             front_edge_override=front_edge_ovr,  # type: ignore[arg-type]
             title=title,
             catalog=catalog,
-        )
-        t_lim = float(timeout) if timeout is not None else catalog.solver_config.timeout_seconds
-        pipeline = FloorPlanPipeline(rules_engine=engine, timeout_seconds=t_lim)
-        result = pipeline.run(spec, show_tags=show_tags)
-        elapsed = time.monotonic() - t0
-    except ValidationGateError as exc:
-        return HTTPStatus.UNPROCESSABLE_ENTITY, {
-            "ok": False,
-            "error": str(exc),
-            "issues": [
-                {"code": i.code, "message": i.message, "room_ids": i.room_ids}
-                for i in exc.report.errors
-            ],
-        }
-    except (SolverError, ValueError) as exc:
-        return HTTPStatus.UNPROCESSABLE_ENTITY, {"ok": False, "error": str(exc)}
-    except Exception as exc:
-        return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-
-    summary = _build_plan_summary(result, elapsed)
-    summary["warnings"] = list(draft.warnings) + list(summary.get("warnings", []))
-    plan_id = _store_plan(result, summary)
-    summary["plan_id"] = plan_id
-    summary["svg"] = result.svg_drawing.as_svg()
-    return HTTPStatus.OK, summary
+        ),
+        show_tags=bool(payload.get("show_tags", True)),
+        show_outer_dims=bool(payload.get("show_outer_dimensions", False)),
+        timeout=payload.get("timeout"),
+        extra_warnings=list(draft.warnings),
+    )
 
 
 def export_studio_bytes(plan_id: str | None, fmt: str) -> tuple[int, bytes, str, str]:
@@ -630,7 +601,81 @@ _STUDIO_HTML = """<!doctype html>
       cursor: pointer;
     }
     .tb-btn:hover { background: #f8fafc; border-color: #94a3b8; }
+    .tb-btn.active { background: #0284c7; color: #fff; border-color: #0284c7; }
     .tb-btn:disabled { opacity: 0.4; cursor: default; }
+    .compare-grid {
+      position: absolute;
+      inset: 0;
+      display: none;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      padding: 14px;
+      overflow: auto;
+      cursor: default;
+    }
+    .compare-grid.open { display: grid; }
+    .cmp-card {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+      min-height: 260px;
+    }
+    .cmp-head {
+      padding: 8px 12px;
+      background: #f8fafc;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .cmp-head span { font-size: 11px; color: #64748b; font-weight: 500; }
+    .cmp-body {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px;
+      overflow: hidden;
+      background: #f8fafc;
+      position: relative;
+    }
+    .cmp-body img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      cursor: zoom-in;
+      border-radius: 4px;
+    }
+    .cmp-cad-box {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: zoom-in;
+    }
+    .cmp-cad-box svg {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      display: block;
+      background: #fff;
+    }
+    .cmp-placeholder {
+      color: #64748b;
+      font-size: 12.5px;
+      text-align: center;
+      padding: 16px;
+      line-height: 1.4;
+    }
     .stats-pill {
       font-size: 12px;
       color: #475569;
@@ -846,6 +891,7 @@ _STUDIO_HTML = """<!doctype html>
         <button class="tb-btn" onclick="resetView()">Fit</button>
         <button class="tb-btn" onclick="zoomBy(1.18)">+</button>
         <button class="tb-btn" onclick="toggleGrid()">Grid</button>
+        <button class="tb-btn" id="compareBtn" onclick="toggleCompareMode()">Compare 3 Views</button>
         <span class="stats-pill" id="statsPill">Ready</span>
       </div>
       <div class="tb-group">
@@ -862,6 +908,29 @@ _STUDIO_HTML = """<!doctype html>
       <div id="svgStage">
         <div class="empty-msg" style="padding: 40px;">
           Configure plot dimensions &amp; rooms on the left and click <b>Generate Floor Plan</b> (or press <b>Ctrl+Enter</b>).
+        </div>
+      </div>
+      <div id="compareStage" class="compare-grid">
+        <div class="cmp-card">
+          <div class="cmp-head">1. Original Uploaded Sketch <span>Click to zoom</span></div>
+          <div class="cmp-body">
+            <img id="cmpOrigImg" style="display:none;" alt="Original Uploaded Sketch" onclick="openImageLightbox(this.src)" />
+            <div id="cmpOrigEmpty" class="cmp-placeholder">Choose a handwritten sketch image on the left.</div>
+          </div>
+        </div>
+        <div class="cmp-card">
+          <div class="cmp-head">2. Detected Overlay (CV + PaddleOCR) <span>Click to zoom</span></div>
+          <div class="cmp-body">
+            <img id="cmpOverlayImg" style="display:none;" alt="Detected Sketch Overlay" onclick="openImageLightbox(this.src)" />
+            <div id="cmpOverlayEmpty" class="cmp-placeholder">Click <b>Extract Layout Draft</b> to see detected walls &amp; rooms.</div>
+          </div>
+        </div>
+        <div class="cmp-card">
+          <div class="cmp-head">3. Generated CAD Floor Plan <span>Click to zoom</span></div>
+          <div class="cmp-body">
+            <div id="cmpCadBox" class="cmp-cad-box" style="display:none;" onclick="openCadLightbox()"></div>
+            <div id="cmpCadEmpty" class="cmp-placeholder">Click <b>Generate CAD Plan</b> to render final CAD output.</div>
+          </div>
         </div>
       </div>
     </div>
@@ -949,10 +1018,10 @@ _STUDIO_HTML = """<!doctype html>
     function toggleGrid() { document.getElementById("canvasWrap").classList.toggle("grid-on"); }
 
     const wrap = document.getElementById("canvasWrap");
-    wrap.addEventListener("mousedown", e => { dragging = true; startX = e.clientX - panX; startY = e.clientY - panY; });
+    wrap.addEventListener("mousedown", e => { if (compareMode) return; dragging = true; startX = e.clientX - panX; startY = e.clientY - panY; });
     window.addEventListener("mousemove", e => { if (!dragging) return; panX = e.clientX - startX; panY = e.clientY - startY; applyTransform(); });
     window.addEventListener("mouseup", () => { dragging = false; });
-    wrap.addEventListener("wheel", e => { e.preventDefault(); zoomBy(e.deltaY < 0 ? 1.09 : 0.92); }, { passive: false });
+    wrap.addEventListener("wheel", e => { if (compareMode) return; e.preventDefault(); zoomBy(e.deltaY < 0 ? 1.09 : 0.92); }, { passive: false });
 
     function switchTab(name, btn) {
       document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
@@ -964,8 +1033,13 @@ _STUDIO_HTML = """<!doctype html>
 
     function showPlan(data) {
       currentPlanId = data.plan_id;
+      currentCadSvg = data.svg;
       document.querySelectorAll(".export-btn").forEach(b => b.disabled = false);
       document.getElementById("svgStage").innerHTML = data.svg;
+      const cmpCadBox = document.getElementById("cmpCadBox");
+      cmpCadBox.innerHTML = data.svg;
+      cmpCadBox.style.display = "flex";
+      document.getElementById("cmpCadEmpty").style.display = "none";
       resetView();
       document.getElementById("statsPill").textContent =
         `${data.plot} | ${data.area_sqft} sqft | Fill ${data.utilization_pct}% | ${data.elapsed_sec}s`;
@@ -1048,7 +1122,22 @@ _STUDIO_HTML = """<!doctype html>
     }
 
     let currentDraft = null;
+    let compareMode = false;
+    let currentOriginalB64 = "";
+    let currentCadSvg = "";
     const ROOM_TYPES_OPT = ["bedroom","porch","kitchen","living_room","dining_room","store","toilet","puja","ots","lobby","staircase"];
+
+    function setCompareMode(enabled) {
+      compareMode = !!enabled;
+      document.getElementById("compareStage").classList.toggle("open", compareMode);
+      document.getElementById("svgStage").style.display = compareMode ? "none" : "block";
+      document.getElementById("compareBtn").classList.toggle("active", compareMode);
+      document.getElementById("canvasWrap").style.cursor = compareMode ? "default" : "grab";
+    }
+
+    function toggleCompareMode() {
+      setCompareMode(!compareMode);
+    }
 
     function switchMode(mode) {
       const isSketch = mode === "sketch";
@@ -1056,7 +1145,25 @@ _STUDIO_HTML = """<!doctype html>
       document.getElementById("modeSketchBtn").classList.toggle("active", isSketch);
       document.getElementById("promptDock").style.display = isSketch ? "none" : "flex";
       document.getElementById("sketchDock").style.display = isSketch ? "flex" : "none";
+      setCompareMode(isSketch);
     }
+
+    document.getElementById("sketchFile").addEventListener("change", async e => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const b64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      currentOriginalB64 = b64;
+      const origImg = document.getElementById("cmpOrigImg");
+      origImg.src = b64;
+      origImg.style.display = "block";
+      document.getElementById("cmpOrigEmpty").style.display = "none";
+      setCompareMode(true);
+    });
 
     function renderDraftRooms() {
       const list = document.getElementById("draftRoomsList");
@@ -1084,12 +1191,17 @@ _STUDIO_HTML = """<!doctype html>
       const btn = document.getElementById("extractBtn");
       btn.disabled = true; btn.textContent = "Running CV + OCR...";
       try {
-        const b64 = await new Promise((resolve, reject) => {
+        const b64 = currentOriginalB64 || await new Promise((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(reader.result);
           reader.onerror = reject;
           reader.readAsDataURL(fileInput.files[0]);
         });
+        currentOriginalB64 = b64;
+        const origImg = document.getElementById("cmpOrigImg");
+        origImg.src = b64;
+        origImg.style.display = "block";
+        document.getElementById("cmpOrigEmpty").style.display = "none";
         const res = await fetch("/api/sketch/extract", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1110,11 +1222,17 @@ _STUDIO_HTML = """<!doctype html>
         document.getElementById("draftReviewSec").style.display = "flex";
         document.getElementById("draftPlotInput").value = currentDraft.plot_text;
         const img = document.getElementById("sketchOverlayImg");
+        const cmpOv = document.getElementById("cmpOverlayImg");
         if (data.overlay_png_base64) {
-          img.src = "data:image/png;base64," + data.overlay_png_base64;
+          const ovSrc = "data:image/png;base64," + data.overlay_png_base64;
+          img.src = ovSrc;
           img.style.display = "block";
           document.getElementById("sketchOverlayHint").style.display = "block";
+          cmpOv.src = ovSrc;
+          cmpOv.style.display = "block";
+          document.getElementById("cmpOverlayEmpty").style.display = "none";
         }
+        setCompareMode(true);
         renderDraftRooms();
       } catch (e) {
         err.textContent = "Extract failed: " + e.message;
@@ -1159,11 +1277,20 @@ _STUDIO_HTML = """<!doctype html>
       }
     }
 
-    function openSketchLightbox() {
-      const src = document.getElementById("sketchOverlayImg").src;
+    function openImageLightbox(src) {
       if (!src) return;
       document.getElementById("sketchLightboxImg").src = src;
       document.getElementById("sketchLightbox").classList.add("open");
+    }
+
+    function openCadLightbox() {
+      if (!currentCadSvg) return;
+      const svgUrl = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(currentCadSvg);
+      openImageLightbox(svgUrl);
+    }
+
+    function openSketchLightbox() {
+      openImageLightbox(document.getElementById("sketchOverlayImg").src);
     }
 
     function closeSketchLightbox() {

@@ -21,7 +21,11 @@ from src.core.models import (
     SketchSpatialOrder,
     SketchTouchingPair,
 )
-from src.core.rules import RoomCatalog, infer_front_edge_from_perimeter
+from src.core.rules import (
+    RoomCatalog,
+    compute_spatial_orders,
+    infer_front_edge_from_perimeter,
+)
 from src.sketch.sketch_ocr import (
     OCRToken,
     SketchOCR,
@@ -81,7 +85,7 @@ def normalize_paper_and_ink_mask(image_bgr: np.ndarray) -> np.ndarray:
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY_INV,
         35,
-        14,
+        10,
     )
     # Strip single-pixel camera grain
     ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
@@ -214,12 +218,9 @@ def _erase_text_preserve_walls(
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(roi, connectivity=8)
         for cid in range(1, num_labels):
             cx, cy, cw, ch, area = stats[cid]
-            # Only erase stroke blobs contained cleanly inside text box (not walls spanning edge-to-edge)
-            touches_opposite_x = cx == 0 and (cx + cw) >= bw - 1
-            touches_opposite_y = cy == 0 and (cy + ch) >= bh - 1
-            if touches_opposite_x and cw > bh * 1.4:
-                continue
-            if touches_opposite_y and ch > bw * 1.4:
+            # Never erase any ink component touching the OCR box border (protects adjacent walls)
+            touches_border = cx == 0 or cy == 0 or (cx + cw) >= bw or (cy + ch) >= bh
+            if touches_border:
                 continue
             if area < 0.75 * bw * bh:
                 roi[labels == cid] = 0
@@ -304,11 +305,11 @@ def _segment_rooms_from_walls(
         if sp_stats[sid, cv2.CC_STAT_AREA] < 35:
             roi[sp_lbl == sid] = 0
 
-    # Reinforce walls & draw crisp outer perimeter so plot is closed
-    h_heal = cv2.morphologyEx(roi, cv2.MORPH_CLOSE, np.ones((1, 11), np.uint8))
-    v_heal = cv2.morphologyEx(roi, cv2.MORPH_CLOSE, np.ones((11, 1), np.uint8))
+    # Reinforce slightly angled/thin walls & draw crisp outer perimeter so plot is closed
+    h_heal = cv2.morphologyEx(roi, cv2.MORPH_CLOSE, np.ones((3, 17), np.uint8))
+    v_heal = cv2.morphologyEx(roi, cv2.MORPH_CLOSE, np.ones((17, 3), np.uint8))
     walls = cv2.bitwise_or(roi, cv2.bitwise_or(h_heal, v_heal))
-    walls = cv2.morphologyEx(walls, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    walls = cv2.morphologyEx(walls, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
     cv2.rectangle(walls, (0, 0), (rw - 1, rh - 1), 255, thickness=3)
 
     free_space = cv2.bitwise_not(walls)
@@ -369,30 +370,6 @@ def _segment_rooms_from_walls(
                 next_id += 1
 
     return final_map, region_to_tokens
-
-
-def _rotate_norm_point(nx: float, ny: float, front_edge: str) -> tuple[float, float]:
-    """Rotate normalized [0..1] point so `front_edge` lands at bottom (`ny == 1.0`)."""
-    if front_edge == "bottom":
-        return nx, ny
-    if front_edge == "top":
-        return 1.0 - nx, 1.0 - ny
-    if front_edge == "left":
-        return ny, 1.0 - nx
-    if front_edge == "right":
-        return 1.0 - ny, nx
-    return nx, ny
-
-
-def _rotate_norm_box(nx1: float, ny1: float, nx2: float, ny2: float, front_edge: str) -> tuple[float, float, float, float]:
-    p1 = _rotate_norm_point(nx1, ny1, front_edge)
-    p2 = _rotate_norm_point(nx2, ny2, front_edge)
-    return (
-        max(0.0, min(1.0, min(p1[0], p2[0]))),
-        max(0.0, min(1.0, min(p1[1], p2[1]))),
-        max(0.0, min(1.0, max(p1[0], p2[0]))),
-        max(0.0, min(1.0, max(p1[1], p2[1]))),
-    )
 
 
 def _rotate_label_map(label_map: np.ndarray, front_edge: str) -> np.ndarray:
@@ -619,8 +596,9 @@ def extract_sketch_draft(
 
     gate_raw_x = _detect_front_gate_hint(cleaned_ink, rect, detected_front_edge)
 
-    # Rotate region map & gate coordinate so FRONT always maps to bottom (y = plot_length)
+    # Rotate region map, plot BGR crop & gate coordinate so FRONT always maps to bottom
     canon_map = _rotate_label_map(raw_region_map, detected_front_edge)
+    canon_bgr = _rotate_label_map(rect.warped_bgr[py1:py2, px1:px2], detected_front_edge)
     canon_h, canon_w = canon_map.shape[:2]
 
     canon_gate_x: float | None = None
@@ -666,19 +644,28 @@ def extract_sketch_draft(
             ocr_txt = tok.raw_text
             ocr_eng = tok.engine
         else:
-            # Fallback if a major region missed OCR
             area_frac = float(len(xs)) / float(canon_w * canon_h)
             if area_frac < 0.03:
                 continue
-            rtype = RoomType.LOBBY
-            label = "LOBBY"
-            conf = 0.25
-            tw = tl = None
-            ocr_txt = ""
-            ocr_eng = "fallback"
-            warnings.append(
-                f"Detected an unlabeled room region at ({nx1:.2f}, {ny1:.2f}); defaulted to 'LOBBY' — review before export."
-            )
+            # Targeted fallback OCR on the isolated room interior (rescues rotated/cursive words)
+            inset = 6
+            cy1, cy2 = min(canon_h, y1_px + inset), max(0, y2_px - inset)
+            cx1, cx2 = min(canon_w, x1_px + inset), max(0, x2_px - inset)
+            room_crop = canon_bgr[cy1:cy2, cx1:cx2] if (cy2 > cy1 + 16 and cx2 > cx1 + 16) else canon_bgr[y1_px:y2_px, x1_px:x2_px]
+            rescued = ocr.recognize_room_crop(room_crop)
+            if rescued is not None:
+                ocr_txt, rtype, label, conf, tw, tl = rescued
+                ocr_eng = "paddle"
+            else:
+                rtype = RoomType.LOBBY
+                label = "UNLABELED (CHECK)"
+                conf = 0.25
+                tw = tl = None
+                ocr_txt = ""
+                ocr_eng = "fallback"
+                warnings.append(
+                    f"Detected an unlabeled room region at ({nx1:.2f}, {ny1:.2f}); defaulted to 'LOBBY' — review before export."
+                )
 
         raw_entries.append((reg_id, rtype, label, ocr_txt, ocr_eng, conf, tw, tl, nx1, ny1, nx2, ny2, norm_rects))
 
@@ -729,7 +716,7 @@ def extract_sketch_draft(
         )
 
     # Extract pairwise relative spatial orders and touching adjacencies on canonical masks
-    spatial_orders: list[SketchSpatialOrder] = []
+    spatial_orders = compute_spatial_orders(hints)
     touching_pairs: list[SketchTouchingPair] = []
 
     dilate_px = max(10, int(round(min(canon_w, canon_h) * 0.018)))
@@ -742,21 +729,6 @@ def extract_sketch_draft(
     for i in range(len(hints)):
         for j in range(i + 1, len(hints)):
             ha, hb = hints[i], hints[j]
-            # Spatial order
-            v_ov = min(ha.norm_y2, hb.norm_y2) - max(ha.norm_y1, hb.norm_y1)
-            h_ov = min(ha.norm_x2, hb.norm_x2) - max(ha.norm_x1, hb.norm_x1)
-            tol_ord = 0.05
-            if v_ov > 0.04:
-                if ha.norm_x2 <= hb.norm_x1 + tol_ord:
-                    spatial_orders.append(SketchSpatialOrder(source=ha.id, target=hb.id, relation="left_of"))
-                elif hb.norm_x2 <= ha.norm_x1 + tol_ord:
-                    spatial_orders.append(SketchSpatialOrder(source=hb.id, target=ha.id, relation="left_of"))
-            if h_ov > 0.04:
-                if ha.norm_y2 <= hb.norm_y1 + tol_ord:
-                    spatial_orders.append(SketchSpatialOrder(source=ha.id, target=hb.id, relation="above"))
-                elif hb.norm_y2 <= ha.norm_y1 + tol_ord:
-                    spatial_orders.append(SketchSpatialOrder(source=hb.id, target=ha.id, relation="above"))
-
             # Touching adjacency via dilated mask overlap
             inter = dilated_masks[ha.id] & dilated_masks[hb.id]
             if int(inter.sum()) > 0:

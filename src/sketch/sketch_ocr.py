@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 import re
+import threading
 from typing import Any, Literal
 
 import cv2
@@ -137,8 +138,12 @@ def _domain_match_score(text: str, catalog: RoomCatalog) -> float:
     return 0.0
 
 
+_PADDLE_CACHE: dict[tuple[Any, ...], tuple[Any, str]] = {}
+_PADDLE_LOCK = threading.Lock()
+
+
 class SketchOCR:
-    """Lightweight PaddleOCR pipeline with upright rotated-crop retry for vertical labels."""
+    """Lightweight singleton PaddleOCR pipeline with rotated/contrast retry and bounded OCR scale."""
 
     def __init__(self, catalog: RoomCatalog | None = None) -> None:
         self.catalog = catalog or RoomCatalog.from_file()
@@ -147,34 +152,66 @@ class SketchOCR:
         self._paddle_mode: str = "unknown"
         self.diagnostics: dict[str, Any] = {
             "ocr_engine": "paddle",
+            "paddle_ocr_version": self.sk_cfg.paddle_ocr_version,
             "paddle_calls": 0,
             "rotated_retries": 0,
+            "paddle_cache_hit": False,
             "warnings": [],
         }
 
     def _ensure_paddle(self) -> Any:
         if self._paddle is not None:
             return self._paddle
-        from paddleocr import PaddleOCR
 
-        # Support both PaddleOCR 3.x (use_textline_orientation, enable_mkldnn=False) and 2.x
-        try:
-            self._paddle = PaddleOCR(
-                lang=self.sk_cfg.paddle_lang,
-                use_doc_orientation_classify=False,
-                use_doc_unwarping=False,
-                use_textline_orientation=True,
-                enable_mkldnn=False,
-            )
-            self._paddle_mode = "v3" if hasattr(self._paddle, "predict") else "v2"
-        except TypeError:
-            self._paddle = PaddleOCR(
-                lang=self.sk_cfg.paddle_lang,
-                use_angle_cls=True,
-                enable_mkldnn=False,
-            )
-            self._paddle_mode = "v2"
-        return self._paddle
+        cache_key = (
+            self.sk_cfg.paddle_lang,
+            self.sk_cfg.paddle_ocr_version,
+            self.sk_cfg.paddle_det_model_name,
+            self.sk_cfg.paddle_rec_model_name,
+            self.sk_cfg.paddle_det_limit_side_len,
+            self.sk_cfg.paddle_use_textline_orientation,
+        )
+        with _PADDLE_LOCK:
+            cached = _PADDLE_CACHE.get(cache_key)
+            if cached is not None:
+                self._paddle, self._paddle_mode = cached
+                self.diagnostics["paddle_cache_hit"] = True
+                return self._paddle
+
+            from paddleocr import PaddleOCR
+
+            v3_kwargs: dict[str, Any] = {
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+                "use_textline_orientation": self.sk_cfg.paddle_use_textline_orientation,
+                "text_det_limit_side_len": self.sk_cfg.paddle_det_limit_side_len,
+                "enable_mkldnn": False,
+            }
+            if self.sk_cfg.paddle_det_model_name or self.sk_cfg.paddle_rec_model_name:
+                if self.sk_cfg.paddle_det_model_name:
+                    v3_kwargs["text_detection_model_name"] = self.sk_cfg.paddle_det_model_name
+                if self.sk_cfg.paddle_rec_model_name:
+                    v3_kwargs["text_recognition_model_name"] = self.sk_cfg.paddle_rec_model_name
+            else:
+                v3_kwargs["lang"] = self.sk_cfg.paddle_lang
+                if self.sk_cfg.paddle_ocr_version:
+                    v3_kwargs["ocr_version"] = self.sk_cfg.paddle_ocr_version
+
+            # Support both PaddleOCR 3.x and 2.x
+            try:
+                engine = PaddleOCR(**v3_kwargs)
+                mode = "v3" if hasattr(engine, "predict") else "v2"
+            except TypeError:
+                engine = PaddleOCR(
+                    lang=self.sk_cfg.paddle_lang,
+                    use_angle_cls=self.sk_cfg.paddle_use_textline_orientation,
+                    enable_mkldnn=False,
+                )
+                mode = "v2"
+
+            _PADDLE_CACHE[cache_key] = (engine, mode)
+            self._paddle, self._paddle_mode = engine, mode
+            return engine
 
     def _run_paddle_raw(self, image_bgr: np.ndarray) -> list[tuple[list[tuple[float, float]], str, float]]:
         engine = self._ensure_paddle()
@@ -237,7 +274,7 @@ class SketchOCR:
         image_bgr: np.ndarray,
         poly: list[tuple[float, float]],
     ) -> list[tuple[int, np.ndarray]]:
-        """Extract upright rotated crops for vertical boxes and contrast-boosted crops for faint text."""
+        """Extract upright rotated crops (0/180 for horizontal, 90/270 for vertical) with CLAHE boost."""
         h_img, w_img = image_bgr.shape[:2]
         xs = [p[0] for p in poly]
         ys = [p[1] for p in poly]
@@ -254,14 +291,93 @@ class SketchOCR:
         bh = max(1.0, max(ys) - min(ys))
         if bh > bw * 1.35:
             return [
-                (90, cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)),
-                (270, cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE)),
+                (90, SketchOCR._enhance_crop(cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE))),
+                (270, SketchOCR._enhance_crop(cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE))),
             ]
-        return [(0, SketchOCR._enhance_crop(crop))]
+        return [
+            (0, SketchOCR._enhance_crop(crop)),
+            (180, SketchOCR._enhance_crop(cv2.rotate(crop, cv2.ROTATE_180))),
+        ]
+
+    def recognize_room_crop(
+        self,
+        room_crop_bgr: np.ndarray,
+    ) -> tuple[str, RoomType, str, float, int | None, int | None] | None:
+        """Fallback recognition on an unlabeled room interior testing 0/90/270/180 orientations."""
+        if room_crop_bgr.size == 0:
+            return None
+        h_c, w_c = room_crop_bgr.shape[:2]
+        if h_c < 20 or w_c < 20:
+            return None
+
+        # Prefer vertical orientations first if room box itself is tall, otherwise horizontal first
+        orientations = (
+            [
+                cv2.ROTATE_90_CLOCKWISE,
+                cv2.ROTATE_90_COUNTERCLOCKWISE,
+                None,
+                cv2.ROTATE_180,
+            ]
+            if h_c > w_c * 1.15
+            else [
+                None,
+                cv2.ROTATE_180,
+                cv2.ROTATE_90_CLOCKWISE,
+                cv2.ROTATE_90_COUNTERCLOCKWISE,
+            ]
+        )
+        best: tuple[float, str, RoomType, str, float, int | None, int | None] | None = None
+        for rot_code in orientations:
+            cand = room_crop_bgr if rot_code is None else cv2.rotate(room_crop_bgr, rot_code)
+            enhanced = self._enhance_crop(cand) if max(cand.shape[:2]) < 450 else cand
+            self.diagnostics["rotated_retries"] += 1
+            entries = self._run_paddle_raw(
+                cv2.copyMakeBorder(enhanced, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+            )
+            candidates: list[tuple[str, float]] = [(txt, float(sc)) for _poly, txt, sc in entries]
+            if len(entries) >= 2:
+                joined_txt = " ".join(txt.strip() for _poly, txt, _sc in entries if txt.strip())
+                avg_sc = sum(float(sc) for _poly, txt, sc in entries if txt.strip()) / max(
+                    1, sum(1 for _poly, txt, _sc in entries if txt.strip())
+                )
+                if joined_txt:
+                    candidates.append((joined_txt, avg_sc))
+            for txt, sc in candidates:
+                matched = classify_room_token(txt, self.catalog)
+                if matched is None:
+                    continue
+                rtype, label, f_score, tw, tl = matched
+                eff_conf = round(min(1.0, (float(sc) * 0.6 + (f_score / 100.0) * 0.4)), 3)
+                rank = f_score + eff_conf * 20.0
+                if best is None or rank > best[0]:
+                    best = (rank, txt.strip(), rtype, label, eff_conf, tw, tl)
+            if best is not None and best[0] >= 100.0:
+                break
+
+        if best is None:
+            return None
+        return best[1], best[2], best[3], best[4], best[5], best[6]
 
     def recognize_image(self, image_bgr: np.ndarray) -> list[OCRToken]:
-        """Run PaddleOCR detection/recognition with rotated-crop retry on vertical labels."""
-        raw_boxes = self._run_paddle_raw(image_bgr)
+        """Run PaddleOCR detection/recognition on bounded resolution + full-res retry crops."""
+        h_img, w_img = image_bgr.shape[:2]
+        ocr_cap = max(320, int(self.sk_cfg.ocr_max_dim_px))
+        longest = max(h_img, w_img)
+        if longest > ocr_cap:
+            scale = ocr_cap / float(longest)
+            ocr_img = cv2.resize(
+                image_bgr,
+                (int(round(w_img * scale)), int(round(h_img * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+            inv_scale = 1.0 / scale
+            raw_boxes = [
+                ([(pt[0] * inv_scale, pt[1] * inv_scale) for pt in poly], txt, sc)
+                for poly, txt, sc in self._run_paddle_raw(ocr_img)
+            ]
+        else:
+            raw_boxes = self._run_paddle_raw(image_bgr)
+
         tokens: list[OCRToken] = []
         conf_thresh = float(self.sk_cfg.paddle_confidence_threshold)
 
@@ -277,7 +393,8 @@ class SketchOCR:
             best_angle = 0
             best_domain = _domain_match_score(best_text, self.catalog)
 
-            if not best_text or best_conf < conf_thresh or best_domain < 85.0:
+            needs_retry = not best_text or best_domain < 82.0
+            if needs_retry:
                 for angle, crop in self._extract_retry_crops(image_bgr, poly):
                     self.diagnostics["rotated_retries"] += 1
                     retry_res = self._run_paddle_crop(crop)
