@@ -9,8 +9,13 @@ from pathlib import Path
 import cairosvg
 import drawsvg as draw
 import ezdxf
-from shapely.geometry import Point, box
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.geometry.polygon import orient as _orient_poly
 from shapely.ops import unary_union
+try:
+    from shapely import polylabel as _shapely_polylabel
+except ImportError:
+    _shapely_polylabel = None
 
 from src.core.models import (
     DoorOpening,
@@ -36,26 +41,119 @@ from src.core.models import (
     validate_geometry_gate,
     validate_layout_gate,
 )
-from src.core.rules import ArchitecturalRulesEngine
+from src.core.rules import ArchitecturalRulesEngine, plot_side_to_canvas_edge
 from src.core.solver import LayoutSolver, SketchRectifierSolver, TopologyBuilder, TopologyPlan
+
+
+def _iter_plot_edges_u(plot_polygon: list[tuple[int, int]] | None):
+    """Yield (p1, p2, ux, uy, nx, ny, seg_len, is_angled) in units with outward normal."""
+    if not plot_polygon or len(plot_polygon) < 3:
+        return
+    poly = _orient_poly(Polygon(plot_polygon), 1.0)
+    if not poly.is_valid or poly.is_empty:
+        return
+    coords = list(poly.exterior.coords)
+    for idx in range(len(coords) - 1):
+        x1, y1 = float(coords[idx][0]), float(coords[idx][1])
+        x2, y2 = float(coords[idx + 1][0]), float(coords[idx + 1][1])
+        dx, dy = x2 - x1, y2 - y1
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1.0:
+            continue
+        ux, uy = dx / seg_len, dy / seg_len
+        nx, ny = -uy, ux
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        if poly.contains(Point(mx + nx * 0.5, my + ny * 0.5)):
+            nx, ny = -nx, -ny
+        is_angled = abs(dx) > 1.0 and abs(dy) > 1.0
+        yield (x1, y1), (x2, y2), ux, uy, nx, ny, seg_len, is_angled
+
+
+def _upright_angle_deg(ux: float, uy: float) -> float:
+    """Return text rotation angle in degrees kept strictly upright in (-90, 90]."""
+    deg = math.degrees(math.atan2(uy, ux))
+    while deg <= -90.0:
+        deg += 180.0
+    while deg > 90.0:
+        deg -= 180.0
+    return deg
+
+
+def _room_span_on_edge_u(
+    room_poly,
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    ext_t: float,
+) -> tuple[float, float] | None:
+    """Project `room_poly` near boundary line `p1->p2` onto [0, seg_len] if adjacent."""
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    seg_len = math.hypot(dx, dy)
+    if seg_len < 1.0:
+        return None
+    ux, uy = dx / seg_len, dy / seg_len
+    band = LineString([p1, p2]).buffer(ext_t + 3.0, cap_style=2)
+    touch = room_poly.intersection(band)
+    if touch.is_empty or touch.area < 1.0:
+        return None
+    geoms = list(touch.geoms) if hasattr(touch, "geoms") else [touch]
+    ts: list[float] = []
+    for g in geoms:
+        if g.is_empty or not hasattr(g, "exterior"):
+            continue
+        for vx, vy in g.exterior.coords:
+            t = (vx - p1[0]) * ux + (vy - p1[1]) * uy
+            ts.append(max(0.0, min(seg_len, t)))
+    if len(ts) < 2:
+        return None
+    s, e = min(ts), max(ts)
+    return (s, e) if e - s > 2.0 else None
+
+
+def _front_gate_room_span(
+    room: SolvedRoom,
+    layout: SolvedLayout,
+) -> tuple[int, int] | None:
+    """Return widening [start, end] units of `room` along `layout.front_edge`, or None."""
+    ext_t = layout.external_wall_thickness
+    fe = layout.front_edge
+    best: tuple[int, int] | None = None
+    for rc in room.all_rects:
+        if fe == "bottom" and rc.y2 >= layout.plot_length - ext_t:
+            span = (rc.x, rc.x2)
+        elif fe == "top" and rc.y <= ext_t:
+            span = (rc.x, rc.x2)
+        elif fe == "left" and rc.x <= ext_t:
+            span = (rc.y, rc.y2)
+        elif fe == "right" and rc.x2 >= layout.plot_width - ext_t:
+            span = (rc.y, rc.y2)
+        else:
+            continue
+        if best is None or (span[1] - span[0]) > (best[1] - best[0]):
+            best = span
+    return best
 
 
 def select_main_gate_span_units(
     layout: SolvedLayout,
     st: StyleConfig,
 ) -> tuple[SolvedRoom, int, int, int, int] | None:
-    """Resolve front Main Gate host room and (gx1_u, gx2_u, gate_w_u, pillar_u) in half-inch units.
+    """Resolve front Main Gate host room and (gs_u, ge_u, gate_w_u, pillar_u) along front_edge.
 
     Only rooms matching `st.main_gate_room_priority` (e.g. porch -> lobby -> living_room)
-    on the front edge may host the Main Gate; private/service rooms are never selected.
+    on `layout.front_edge` may host the Main Gate; private/service rooms are never selected.
     """
     if not st.show_main_gate or not layout.rooms:
         return None
     if layout.open_sides and PlotSide.FRONT not in set(layout.open_sides):
         return None
 
-    front_threshold = layout.plot_length - layout.external_wall_thickness
-    front_rooms = [r for r in layout.rooms if r.y2 >= front_threshold]
+    span_by_room: dict[str, tuple[int, int]] = {}
+    front_rooms: list[SolvedRoom] = []
+    for r in layout.rooms:
+        sp = _front_gate_room_span(r, layout)
+        if sp is not None and sp[1] > sp[0]:
+            span_by_room[r.id] = sp
+            front_rooms.append(r)
     if not front_rooms:
         return None
 
@@ -63,34 +161,34 @@ def select_main_gate_span_units(
     for rtype in st.main_gate_room_priority:
         cand = [r for r in front_rooms if r.type == rtype]
         if cand:
-            gate_room = max(cand, key=lambda r: r.width)
+            gate_room = max(cand, key=lambda r: span_by_room[r.id][1] - span_by_room[r.id][0])
             break
     if gate_room is None:
         return None
 
-    room_w_u = gate_room.x2 - gate_room.x
+    span_s, span_e = span_by_room[gate_room.id]
+    room_span_u = span_e - span_s
     pillar_u = min(
         int(round(st.main_gate_pillar_inches * UNITS_PER_INCH)),
-        max(3 * UNITS_PER_INCH, int(round(room_w_u * 0.08))),
+        max(3 * UNITS_PER_INCH, int(round(room_span_u * 0.08))),
     )
-    inner_u = max(12 * UNITS_PER_INCH, room_w_u - 2 * pillar_u)
+    inner_u = max(12 * UNITS_PER_INCH, room_span_u - 2 * pillar_u)
     max_w_u = int(round(st.main_gate_max_width_inches * UNITS_PER_INCH))
     min_w_u = int(round(st.main_gate_min_width_inches * UNITS_PER_INCH))
     gate_w_u = min(max_w_u, max(min(inner_u, min_w_u), inner_u))
-    gate_hint_x = layout.metadata.get("gate_hint_x") if isinstance(layout.metadata, dict) else None
-    if isinstance(gate_hint_x, (int, float)) and 0.0 <= float(gate_hint_x) <= 1.0:
-        hint_x_u = int(round(float(gate_hint_x) * layout.plot_width))
-        min_mid = gate_room.x + pillar_u + gate_w_u // 2
-        max_mid = gate_room.x2 - pillar_u - gate_w_u // 2
-        if min_mid <= max_mid:
-            mid_x_u = max(min_mid, min(max_mid, hint_x_u))
-        else:
-            mid_x_u = (gate_room.x + gate_room.x2) // 2
+
+    axis_len = layout.plot_width if layout.front_edge in ("top", "bottom") else layout.plot_length
+    gate_hint_pos = layout.metadata.get("gate_hint_x") if isinstance(layout.metadata, dict) else None
+    if isinstance(gate_hint_pos, (int, float)) and 0.0 <= float(gate_hint_pos) <= 1.0:
+        hint_u = int(round(float(gate_hint_pos) * axis_len))
+        min_mid = span_s + pillar_u + gate_w_u // 2
+        max_mid = span_e - pillar_u - gate_w_u // 2
+        mid_u = max(min_mid, min(max_mid, hint_u)) if min_mid <= max_mid else (span_s + span_e) // 2
     else:
-        mid_x_u = (gate_room.x + gate_room.x2) // 2
-    gx1_u = mid_x_u - gate_w_u // 2
-    gx2_u = gx1_u + gate_w_u
-    return gate_room, gx1_u, gx2_u, gate_w_u, pillar_u
+        mid_u = (span_s + span_e) // 2
+    gs_u = mid_u - gate_w_u // 2
+    ge_u = gs_u + gate_w_u
+    return gate_room, gs_u, ge_u, gate_w_u, pillar_u
 
 
 # ==============================================================================
@@ -126,8 +224,112 @@ class _BoundarySeg:
         return "vertical" if self.side in {"left", "right"} else "horizontal"
 
 
+def select_vector_main_gate(
+    layout: SolvedLayout,
+    st: StyleConfig,
+) -> dict | None:
+    """Resolve Main Gate endpoints & outward normal on slanted/non-orthogonal front walls."""
+    if not st.show_main_gate or not layout.rooms:
+        return None
+    if layout.open_sides and PlotSide.FRONT not in set(layout.open_sides):
+        return None
+    if layout.plot_shape_kind != "non_orthogonal" or not layout.plot_polygon or len(layout.plot_polygon) < 3:
+        return None
+
+    fe = layout.front_edge
+    ext_t = layout.external_wall_thickness
+    front_edges = []
+    for p1, p2, ux, uy, nx, ny, seg_len, is_angled in _iter_plot_edges_u(layout.plot_polygon):
+        matches_fe = (
+            (fe == "top" and ny < -0.35)
+            or (fe == "bottom" and ny > 0.35)
+            or (fe == "left" and nx < -0.35)
+            or (fe == "right" and nx > 0.35)
+        )
+        if matches_fe:
+            front_edges.append((p1, p2, ux, uy, nx, ny, seg_len, is_angled))
+    if not front_edges:
+        return None
+
+    room_polys = {r.id: _room_union_polygon(r) for r in layout.rooms}
+    matches: list[tuple[int, SolvedRoom, tuple, float, float]] = []
+    for prio, rtype in enumerate(st.main_gate_room_priority):
+        for r in layout.rooms:
+            if r.type != rtype:
+                continue
+            rpoly = room_polys[r.id]
+            for edge in front_edges:
+                sp = _room_span_on_edge_u(rpoly, edge[0], edge[1], ext_t)
+                if sp is not None and sp[1] - sp[0] > 12.0:
+                    matches.append((prio, r, edge, sp[0], sp[1]))
+    if not matches:
+        return None
+
+    matches.sort(key=lambda item: (item[0], -(item[4] - item[3])))
+    _, gate_room, edge, span_s, span_e = matches[0]
+    p1, p2, ux, uy, nx, ny, seg_len, is_angled = edge
+    room_span_u = span_e - span_s
+    pillar_u = min(
+        float(st.main_gate_pillar_inches * UNITS_PER_INCH),
+        max(3.0 * UNITS_PER_INCH, room_span_u * 0.08),
+    )
+    inner_u = max(12.0 * UNITS_PER_INCH, room_span_u - 2.0 * pillar_u)
+    max_w_u = float(st.main_gate_max_width_inches * UNITS_PER_INCH)
+    min_w_u = float(st.main_gate_min_width_inches * UNITS_PER_INCH)
+    gate_w_u = min(max_w_u, max(min(inner_u, min_w_u), inner_u))
+    if gate_w_u > room_span_u - 2.0:
+        gate_w_u = max(12.0, room_span_u - 2.0 * pillar_u)
+
+    axis_len = layout.plot_width if fe in ("top", "bottom") else layout.plot_length
+    gate_hint_pos = layout.metadata.get("gate_hint_x") if isinstance(layout.metadata, dict) else None
+    min_mid = span_s + pillar_u + gate_w_u * 0.5
+    max_mid = span_e - pillar_u - gate_w_u * 0.5
+    if isinstance(gate_hint_pos, (int, float)) and 0.0 <= float(gate_hint_pos) <= 1.0 and min_mid <= max_mid:
+        hint_coord = float(gate_hint_pos) * axis_len
+        if fe in ("top", "bottom"):
+            hint_t = (hint_coord - p1[0]) / ux if abs(ux) > 0.1 else 0.5 * (span_s + span_e)
+        else:
+            hint_t = (hint_coord - p1[1]) / uy if abs(uy) > 0.1 else 0.5 * (span_s + span_e)
+        mid_u = max(min_mid, min(max_mid, hint_t))
+    else:
+        mid_u = 0.5 * (span_s + span_e)
+
+    gs_t = mid_u - 0.5 * gate_w_u
+    ge_t = gs_t + gate_w_u
+    # Ensure tangent goes left->right (top/bottom) or top->bottom (left/right) for clean upright text
+    if (fe in ("top", "bottom") and ux < 0) or (fe in ("left", "right") and uy < 0):
+        origin = (p1[0] + ux * ge_t, p1[1] + uy * ge_t)
+        end_pt = (p1[0] + ux * gs_t, p1[1] + uy * gs_t)
+        ux, uy = -ux, -uy
+        raw_s = seg_len - ge_t
+        raw_e = seg_len - gs_t
+    else:
+        origin = (p1[0] + ux * gs_t, p1[1] + uy * gs_t)
+        end_pt = (p1[0] + ux * ge_t, p1[1] + uy * ge_t)
+        raw_s, raw_e = gs_t, ge_t
+
+    return {
+        "room": gate_room,
+        "edge_p1": p1,
+        "edge_p2": p2,
+        "origin": origin,
+        "end_pt": end_pt,
+        "u_vec": (ux, uy),
+        "n_vec": (nx, ny),
+        "gate_w_u": gate_w_u,
+        "pillar_u": pillar_u,
+        "edge_span_s": raw_s,
+        "edge_span_e": raw_e,
+        "is_angled": is_angled,
+    }
+
+
 def _room_union_polygon(room: SolvedRoom):
-    """Return Shapely union of all integer clear-internal rectangles of a room."""
+    """Return Shapely polygon of room's clipped polygon when present, else union of all rects."""
+    if room.polygon and len(room.polygon) >= 3:
+        poly = _orient_poly(Polygon(room.polygon), 1.0)
+        if poly.is_valid and not poly.is_empty:
+            return poly
     return unary_union([box(rc.x, rc.y, rc.x2, rc.y2) for rc in room.all_rects])
 
 
@@ -141,17 +343,19 @@ def _extract_room_boundary_segments(room: SolvedRoom, poly) -> list[_BoundarySeg
         for ring in [g.exterior, *g.interiors]:
             coords = list(ring.coords)
             for idx in range(len(coords) - 1):
+                dx = coords[idx + 1][0] - coords[idx][0]
+                dy = coords[idx + 1][1] - coords[idx][1]
                 x1, y1 = int(round(coords[idx][0])), int(round(coords[idx][1]))
                 x2, y2 = int(round(coords[idx + 1][0])), int(round(coords[idx + 1][1]))
-                if x1 == x2 and y1 != y2:
+                if abs(dx) <= 0.6 and abs(dy) > 0.6 and y1 != y2:
                     s, e = min(y1, y2), max(y1, y2)
                     my = 0.5 * (s + e)
-                    side = "left" if g.contains(Point(x1 + 0.25, my)) else "right"
+                    side = "left" if g.contains(Point(x1 + 0.5, my)) else "right"
                     raw.append(_BoundarySeg(side=side, fixed=x1, start=s, end=e))
-                elif y1 == y2 and x1 != x2:
+                elif abs(dy) <= 0.6 and abs(dx) > 0.6 and x1 != x2:
                     s, e = min(x1, x2), max(x1, x2)
                     mx = 0.5 * (s + e)
-                    side = "top" if g.contains(Point(mx, y1 + 0.25)) else "bottom"
+                    side = "top" if g.contains(Point(mx, y1 + 0.5)) else "bottom"
                     raw.append(_BoundarySeg(side=side, fixed=y1, start=s, end=e))
 
     # Merge any contiguous collinear segments with the same side & fixed coordinate
@@ -189,7 +393,7 @@ class GeometryBuilder:
 
         walls = self._build_deduplicated_walls(layout_copy, room_polys_units, room_segs)
         doors, unplaced_doors = self._place_doors(layout_copy, walls, room_segs)
-        windows, unplaced_windows = self._place_windows(layout_copy, walls, doors, room_segs)
+        windows, unplaced_windows = self._place_windows(layout_copy, walls, doors, room_segs, room_polys_units)
 
         room_map = {r.id: r for r in layout_copy.rooms}
         for r in layout_copy.rooms:
@@ -219,60 +423,134 @@ class GeometryBuilder:
             unplaced_required_windows=unplaced_windows,
         )
 
-        wall_boxes = [
-            box(
-                units_to_inches(w.x1),
-                units_to_inches(w.y1),
-                units_to_inches(w.x2),
-                units_to_inches(w.y2),
+        wall_boxes = []
+        for w in walls:
+            if w.is_dashed or w.thickness <= 0:
+                continue
+            if w.orientation == "angled" and w.p1 is not None and w.p2 is not None:
+                wall_boxes.append(
+                    LineString(
+                        [
+                            (units_to_inches(w.p1[0]), units_to_inches(w.p1[1])),
+                            (units_to_inches(w.p2[0]), units_to_inches(w.p2[1])),
+                        ]
+                    ).buffer(units_to_inches(w.thickness) / 2.0, cap_style=2, join_style=2)
+                )
+            else:
+                wall_boxes.append(
+                    box(
+                        units_to_inches(w.x1),
+                        units_to_inches(w.y1),
+                        units_to_inches(w.x2),
+                        units_to_inches(w.y2),
+                    )
+                )
+
+        # Include exact mitered perimeter shell for slanted/non-orthogonal outer plots
+        if (
+            layout_copy.plot_shape_kind == "non_orthogonal"
+            and layout_copy.plot_polygon
+            and len(layout_copy.plot_polygon) >= 3
+        ):
+            ext_t_in = units_to_inches(layout_copy.external_wall_thickness)
+            plot_poly_in = _orient_poly(
+                Polygon([(units_to_inches(px), units_to_inches(py)) for px, py in layout_copy.plot_polygon]),
+                1.0,
             )
-            for w in walls
-            if not w.is_dashed and w.thickness > 0
-        ]
-        room_clear_cuts = [
-            box(
-                units_to_inches(rc.x),
-                units_to_inches(rc.y),
-                units_to_inches(rc.x2),
-                units_to_inches(rc.y2),
-            )
-            for r in layout_copy.rooms
-            for rc in r.all_rects
-        ]
+            if plot_poly_in.is_valid and not plot_poly_in.is_empty:
+                inner_in = plot_poly_in.buffer(-ext_t_in, join_style=2)
+                if inner_in.is_empty:
+                    inner_in = plot_poly_in.buffer(-max(0.5, ext_t_in * 0.5), join_style=2)
+                if not inner_in.is_empty:
+                    outer_shell = plot_poly_in.difference(inner_in)
+                    if not outer_shell.is_empty:
+                        wall_boxes.append(outer_shell)
+
+        def _scale_poly_to_inches(upoly):
+            geoms = list(upoly.geoms) if hasattr(upoly, "geoms") else [upoly]
+            scaled = []
+            for g in geoms:
+                if g.is_empty or not hasattr(g, "exterior"):
+                    continue
+                ext_pts = [(units_to_inches(float(px)), units_to_inches(float(py))) for px, py in g.exterior.coords]
+                holes = [
+                    [(units_to_inches(float(hx)), units_to_inches(float(hy))) for hx, hy in ring.coords]
+                    for ring in g.interiors
+                ]
+                sp = Polygon(ext_pts, holes)
+                if sp.is_valid and not sp.is_empty:
+                    scaled.append(sp)
+            return scaled
+
+        room_clear_cuts = []
+        for r in layout_copy.rooms:
+            if r.polygon and len(r.polygon) >= 3:
+                room_clear_cuts.extend(_scale_poly_to_inches(room_polys_units[r.id]))
+            else:
+                for rc in r.all_rects:
+                    room_clear_cuts.append(
+                        box(
+                            units_to_inches(rc.x),
+                            units_to_inches(rc.y),
+                            units_to_inches(rc.x2),
+                            units_to_inches(rc.y2),
+                        )
+                    )
 
         carved_polys: list[PolygonWithHoles] = []
         if wall_boxes:
             merged_walls = unary_union(wall_boxes)
-            opening_cuts = [
-                box(
-                    units_to_inches(d.x1),
-                    units_to_inches(d.y1),
-                    units_to_inches(d.x2),
-                    units_to_inches(d.y2),
+            wall_t_map = {w.id: w.thickness for w in walls}
+
+            def _opening_cut_geom(op):
+                if op.p1 is not None and op.p2 is not None:
+                    cut_t = max(layout_copy.external_wall_thickness, wall_t_map.get(op.wall_id, layout_copy.external_wall_thickness))
+                    return LineString(
+                        [
+                            (units_to_inches(op.p1[0]), units_to_inches(op.p1[1])),
+                            (units_to_inches(op.p2[0]), units_to_inches(op.p2[1])),
+                        ]
+                    ).buffer(units_to_inches(cut_t) / 2.0 + 0.5, cap_style=2, join_style=2)
+                return box(
+                    units_to_inches(op.x1),
+                    units_to_inches(op.y1),
+                    units_to_inches(op.x2),
+                    units_to_inches(op.y2),
                 )
-                for d in doors
-            ] + [
-                box(
-                    units_to_inches(win.x1),
-                    units_to_inches(win.y1),
-                    units_to_inches(win.x2),
-                    units_to_inches(win.y2),
-                )
-                for win in windows
-            ] + room_clear_cuts
-            gate_info = select_main_gate_span_units(layout_copy, self.rules_engine.catalog.style)
+
+            opening_cuts = (
+                [_opening_cut_geom(d) for d in doors]
+                + [_opening_cut_geom(win) for win in windows]
+                + room_clear_cuts
+            )
             front_open_types = set(self.rules_engine.catalog.solver_config.front_open_room_types)
-            if gate_info is not None:
-                gate_room, gx1_u, gx2_u, _, _ = gate_info
-                if gate_room.type not in front_open_types:
+            vec_gate = select_vector_main_gate(layout_copy, self.rules_engine.catalog.style)
+            if vec_gate is not None:
+                if vec_gate["room"].type not in front_open_types:
+                    ext_t_u = layout_copy.external_wall_thickness
+                    nx, ny = vec_gate["n_vec"]
+                    gp1 = vec_gate["origin"]
+                    gp2 = vec_gate["end_pt"]
+                    c1 = (units_to_inches(gp1[0] - nx * 0.5 * ext_t_u), units_to_inches(gp1[1] - ny * 0.5 * ext_t_u))
+                    c2 = (units_to_inches(gp2[0] - nx * 0.5 * ext_t_u), units_to_inches(gp2[1] - ny * 0.5 * ext_t_u))
                     opening_cuts.append(
-                        box(
-                            units_to_inches(gx1_u),
-                            units_to_inches(layout_copy.plot_length - layout_copy.external_wall_thickness),
-                            units_to_inches(gx2_u),
-                            units_to_inches(layout_copy.plot_length),
-                        )
+                        LineString([c1, c2]).buffer(units_to_inches(ext_t_u) / 2.0 + 0.75, cap_style=2, join_style=2)
                     )
+            else:
+                gate_info = select_main_gate_span_units(layout_copy, self.rules_engine.catalog.style)
+                if gate_info is not None:
+                    gate_room, gx1_u, gx2_u, _, _ = gate_info
+                    if gate_room.type not in front_open_types:
+                        ext_t_u = layout_copy.external_wall_thickness
+                        fe = layout_copy.front_edge
+                        if fe == "bottom":
+                            opening_cuts.append(box(units_to_inches(gx1_u), units_to_inches(layout_copy.plot_length - ext_t_u), units_to_inches(gx2_u), units_to_inches(layout_copy.plot_length)))
+                        elif fe == "top":
+                            opening_cuts.append(box(units_to_inches(gx1_u), 0.0, units_to_inches(gx2_u), units_to_inches(ext_t_u)))
+                        elif fe == "left":
+                            opening_cuts.append(box(0.0, units_to_inches(gx1_u), units_to_inches(ext_t_u), units_to_inches(gx2_u)))
+                        else:
+                            opening_cuts.append(box(units_to_inches(layout_copy.plot_width - ext_t_u), units_to_inches(gx1_u), units_to_inches(layout_copy.plot_width), units_to_inches(gx2_u)))
             if opening_cuts:
                 merged_walls = merged_walls.difference(unary_union(opening_cuts))
 
@@ -357,11 +635,58 @@ class GeometryBuilder:
             room_ids: list[str],
             exterior_side: PlotSide | None = None,
             is_dashed: bool = False,
+            p1: tuple[float, float] | None = None,
+            p2: tuple[float, float] | None = None,
+            normal_vec: tuple[float, float] | None = None,
         ) -> None:
             nonlocal wall_idx
+            if orientation == "angled" and p1 is not None and p2 is not None:
+                wall_idx += 1
+                walls.append(
+                    WallSegment(
+                        id=f"W_{wall_idx:03d}",
+                        kind=kind,
+                        orientation="angled",
+                        x1=int(round(min(p1[0], p2[0]))),
+                        y1=int(round(min(p1[1], p2[1]))),
+                        x2=max(int(round(min(p1[0], p2[0]))) + 1, int(round(max(p1[0], p2[0])))),
+                        y2=max(int(round(min(p1[1], p2[1]))) + 1, int(round(max(p1[1], p2[1])))),
+                        p1=(round(p1[0], 3), round(p1[1], 3)),
+                        p2=(round(p2[0], 3), round(p2[1], 3)),
+                        normal_vec=(round(normal_vec[0], 5), round(normal_vec[1], 5)) if normal_vec else None,
+                        thickness=thickness,
+                        room_ids=room_ids,
+                        exterior_side=exterior_side,
+                        is_dashed=is_dashed,
+                    )
+                )
+                return
+
             if not is_dashed:
                 # Trim end-cap extensions cleanly so solid walls never protrude into another room's clear interior
                 for room in layout.rooms:
+                    if room.polygon and len(room.polygon) >= 3:
+                        rpoly = room_polys_units[room.id]
+                        if orientation == "horizontal":
+                            if rpoly.intersects(box(x1 + 0.5, y1 + 0.5, x2 - 0.5, y2 - 0.5)):
+                                minx, miny, maxx, maxy = rpoly.bounds
+                                if miny <= y1 + 0.5 and maxy >= y2 - 0.5:
+                                    if minx <= x1 < maxx and not rpoly.intersects(box(x1 + 0.5, y1 + 0.5, min(maxx, x2), y2 - 0.5)):
+                                        pass
+                                    elif rpoly.intersects(box(x1, y1 + 1.0, min(x1 + thickness, x2), y2 - 1.0)):
+                                        ix1, _, ix2, _ = rpoly.intersection(box(x1, y1 + 1.0, x2, y2 - 1.0)).bounds
+                                        if ix1 <= x1 + 0.5:
+                                            x1 = int(round(ix2))
+                                        elif ix2 >= x2 - 0.5:
+                                            x2 = int(round(ix1))
+                        elif orientation == "vertical":
+                            if rpoly.intersects(box(x1 + 0.5, y1 + 0.5, x2 - 0.5, y2 - 0.5)):
+                                ix1, iy1, ix2, iy2 = rpoly.intersection(box(x1 + 1.0, y1, x2 - 1.0, y2)).bounds
+                                if iy1 <= y1 + 0.5 and iy2 < y2 - 0.5:
+                                    y1 = int(round(iy2))
+                                elif iy2 >= y2 - 0.5 and iy1 > y1 + 0.5:
+                                    y2 = int(round(iy1))
+                        continue
                     for rc in room.all_rects:
                         if orientation == "horizontal" and rc.y <= y1 and rc.y2 >= y2:
                             if rc.x < x2 and rc.x2 > x1:
@@ -498,6 +823,17 @@ class GeometryBuilder:
 
         rooms = layout.rooms
         open_set = set(layout.open_sides)
+        open_canvas_edges = {plot_side_to_canvas_edge(s, layout.front_edge) for s in open_set}
+        canvas_to_side = {
+            plot_side_to_canvas_edge(s, layout.front_edge): s
+            for s in (PlotSide.FRONT, PlotSide.REAR, PlotSide.LEFT, PlotSide.RIGHT)
+        }
+        cutouts = [
+            (ex1, ey1, ex2, ey2)
+            for ex1, ey1, ex2, ey2 in (layout.exclusion_rects or [])
+            if ex2 > ex1 and ey2 > ey1
+        ]
+
         padded_interior = unary_union(
             [
                 box(rc.x - int_t, rc.y - int_t, rc.x2 + int_t, rc.y2 + int_t)
@@ -505,7 +841,20 @@ class GeometryBuilder:
                 for rc in rm.all_rects
             ]
         ) if rooms else box(0, 0, 0, 0)
-        interior_free = box(ext_t, ext_t, plot_w - ext_t, plot_l - ext_t).difference(padded_interior)
+        interior_box = box(ext_t, ext_t, plot_w - ext_t, plot_l - ext_t)
+        if layout.plot_shape_kind == "non_orthogonal" and layout.plot_polygon and len(layout.plot_polygon) >= 3:
+            p_poly = _orient_poly(Polygon(layout.plot_polygon), 1.0)
+            if p_poly.is_valid and not p_poly.is_empty:
+                in_p = p_poly.buffer(-ext_t, join_style=2)
+                if not in_p.is_empty:
+                    interior_box = interior_box.intersection(in_p)
+        for ex1, ey1, ex2, ey2 in cutouts:
+            ox1 = 0 if ex1 <= 0 else ex1 - ext_t
+            oy1 = 0 if ey1 <= 0 else ey1 - ext_t
+            ox2 = plot_w if ex2 >= plot_w else ex2 + ext_t
+            oy2 = plot_l if ey2 >= plot_l else ey2 + ext_t
+            interior_box = interior_box.difference(box(ox1, oy1, ox2, oy2))
+        interior_free = interior_box.difference(padded_interior)
         free_comps = list(interior_free.geoms) if hasattr(interior_free, "geoms") else [interior_free]
         outdoor_geoms = [
             fg
@@ -513,12 +862,44 @@ class GeometryBuilder:
             if not fg.is_empty
             and fg.area > 1.0
             and (
-                (PlotSide.FRONT in open_set and fg.bounds[3] >= plot_l - ext_t - 1e-6)
-                or (PlotSide.REAR in open_set and fg.bounds[1] <= ext_t + 1e-6)
-                or (PlotSide.LEFT in open_set and fg.bounds[0] <= ext_t + 1e-6)
-                or (PlotSide.RIGHT in open_set and fg.bounds[2] >= plot_w - ext_t - 1e-6)
+                ("bottom" in open_canvas_edges and fg.bounds[3] >= plot_l - ext_t - 1e-6)
+                or ("top" in open_canvas_edges and fg.bounds[1] <= ext_t + 1e-6)
+                or ("left" in open_canvas_edges and fg.bounds[0] <= ext_t + 1e-6)
+                or ("right" in open_canvas_edges and fg.bounds[2] >= plot_w - ext_t - 1e-6)
             )
         ]
+
+        def _is_cutout_edge(seg: _BoundarySeg) -> PlotSide | None:
+            for ex1, ey1, ex2, ey2 in cutouts:
+                if seg.side == "left" and ex2 < plot_w and seg.fixed in (ex2, ex2 + ext_t) and min(seg.end, ey2) > max(seg.start, ey1):
+                    is_open_co = (
+                        ("left" in open_canvas_edges and ex1 <= 0)
+                        or ("top" in open_canvas_edges and ey1 <= 0)
+                        or ("bottom" in open_canvas_edges and ey2 >= plot_l)
+                    )
+                    return PlotSide.FRONT if is_open_co else canvas_to_side["left"]
+                if seg.side == "right" and ex1 > 0 and seg.fixed in (ex1, ex1 - ext_t) and min(seg.end, ey2) > max(seg.start, ey1):
+                    is_open_co = (
+                        ("right" in open_canvas_edges and ex2 >= plot_w)
+                        or ("top" in open_canvas_edges and ey1 <= 0)
+                        or ("bottom" in open_canvas_edges and ey2 >= plot_l)
+                    )
+                    return PlotSide.FRONT if is_open_co else canvas_to_side["right"]
+                if seg.side == "top" and ey2 < plot_l and seg.fixed in (ey2, ey2 + ext_t) and min(seg.end, ex2) > max(seg.start, ex1):
+                    is_open_co = (
+                        ("top" in open_canvas_edges and ey1 <= 0)
+                        or ("left" in open_canvas_edges and ex1 <= 0)
+                        or ("right" in open_canvas_edges and ex2 >= plot_w)
+                    )
+                    return PlotSide.FRONT if is_open_co else canvas_to_side["top"]
+                if seg.side == "bottom" and ey1 > 0 and seg.fixed in (ey1, ey1 - ext_t) and min(seg.end, ex2) > max(seg.start, ex1):
+                    is_open_co = (
+                        ("bottom" in open_canvas_edges and ey2 >= plot_l)
+                        or ("left" in open_canvas_edges and ex1 <= 0)
+                        or ("right" in open_canvas_edges and ex2 >= plot_w)
+                    )
+                    return PlotSide.FRONT if is_open_co else canvas_to_side["bottom"]
+            return None
 
         def _is_outdoor_pocket(seg: _BoundarySeg) -> bool:
             if not outdoor_geoms:
@@ -539,11 +920,15 @@ class GeometryBuilder:
             for j in range(i + 1, len(rooms)):
                 _add_shared_edges(rooms[i], rooms[j])
 
-        # 2. Perimeter walls along uncovered outer/inset polygon boundary spans
+        # 2. Perimeter walls along uncovered outer/cutout/inset polygon boundary spans
         for r in rooms:
-            is_open_front = r.type in front_open_types
+            is_open_front_room = r.type in front_open_types
             for seg in room_segs[r.id]:
-                if seg.side == "left":
+                c_side = seg.side
+                is_front_dashed = is_open_front_room and layout.front_edge == c_side
+                mapped_side = canvas_to_side[c_side]
+
+                if c_side == "left":
                     if seg.fixed == ext_t:
                         _add_wall(
                             WallKind.EXTERNAL,
@@ -554,14 +939,30 @@ class GeometryBuilder:
                             min(plot_l, seg.end + ext_t),
                             ext_t,
                             [r.id],
-                            exterior_side=PlotSide.LEFT,
+                            exterior_side=mapped_side,
+                            is_dashed=is_front_dashed,
+                        )
+                    elif seg.fixed == 0:
+                        _add_wall(
+                            WallKind.OPEN_THRESHOLD,
+                            "vertical",
+                            0,
+                            seg.start,
+                            min(plot_w, threshold_t),
+                            seg.end,
+                            threshold_t,
+                            [r.id],
+                            exterior_side=mapped_side,
+                            is_dashed=True,
                         )
                     else:
                         uncovered = _uncovered_spans(walls, "vertical", seg.fixed - int_t, seg.fixed, seg.start, seg.end)
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
+                        co_side = _is_cutout_edge(seg)
+                        is_ext = (co_side is not None) or (seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg))
+                        inset_t = ext_t if is_ext else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -572,10 +973,11 @@ class GeometryBuilder:
                                 min(plot_l, ue + inset_t),
                                 inset_t,
                                 [r.id],
-                                exterior_side=PlotSide.LEFT if inset_t == ext_t else None,
+                                exterior_side=(co_side or mapped_side) if inset_t == ext_t else None,
+                                is_dashed=is_front_dashed,
                             )
 
-                elif seg.side == "right":
+                elif c_side == "right":
                     if seg.fixed == plot_w - ext_t:
                         _add_wall(
                             WallKind.EXTERNAL,
@@ -586,14 +988,30 @@ class GeometryBuilder:
                             min(plot_l, seg.end + ext_t),
                             ext_t,
                             [r.id],
-                            exterior_side=PlotSide.RIGHT,
+                            exterior_side=mapped_side,
+                            is_dashed=is_front_dashed,
+                        )
+                    elif seg.fixed == plot_w:
+                        _add_wall(
+                            WallKind.OPEN_THRESHOLD,
+                            "vertical",
+                            max(0, plot_w - threshold_t),
+                            seg.start,
+                            plot_w,
+                            seg.end,
+                            threshold_t,
+                            [r.id],
+                            exterior_side=mapped_side,
+                            is_dashed=True,
                         )
                     else:
                         uncovered = _uncovered_spans(walls, "vertical", seg.fixed, seg.fixed + int_t, seg.start, seg.end)
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (plot_w - seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
+                        co_side = _is_cutout_edge(seg)
+                        is_ext = (co_side is not None) or (plot_w - seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg))
+                        inset_t = ext_t if is_ext else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -604,10 +1022,11 @@ class GeometryBuilder:
                                 min(plot_l, ue + inset_t),
                                 inset_t,
                                 [r.id],
-                                exterior_side=PlotSide.RIGHT if inset_t == ext_t else None,
+                                exterior_side=(co_side or mapped_side) if inset_t == ext_t else None,
+                                is_dashed=is_front_dashed,
                             )
 
-                elif seg.side == "top":
+                elif c_side == "top":
                     if seg.fixed == ext_t:
                         _add_wall(
                             WallKind.EXTERNAL,
@@ -618,14 +1037,30 @@ class GeometryBuilder:
                             ext_t,
                             ext_t,
                             [r.id],
-                            exterior_side=PlotSide.REAR,
+                            exterior_side=mapped_side,
+                            is_dashed=is_front_dashed,
+                        )
+                    elif seg.fixed == 0:
+                        _add_wall(
+                            WallKind.OPEN_THRESHOLD,
+                            "horizontal",
+                            seg.start,
+                            0,
+                            seg.end,
+                            min(plot_l, threshold_t),
+                            threshold_t,
+                            [r.id],
+                            exterior_side=mapped_side,
+                            is_dashed=True,
                         )
                     else:
                         uncovered = _uncovered_spans(walls, "horizontal", seg.fixed - int_t, seg.fixed, seg.start, seg.end)
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
+                        co_side = _is_cutout_edge(seg)
+                        is_ext = (co_side is not None) or (seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg))
+                        inset_t = ext_t if is_ext else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -636,10 +1071,11 @@ class GeometryBuilder:
                                 seg.fixed,
                                 inset_t,
                                 [r.id],
-                                exterior_side=PlotSide.REAR if inset_t == ext_t else None,
+                                exterior_side=(co_side or mapped_side) if inset_t == ext_t else None,
+                                is_dashed=is_front_dashed,
                             )
 
-                elif seg.side == "bottom":
+                elif c_side == "bottom":
                     if seg.fixed == plot_l - ext_t:
                         _add_wall(
                             WallKind.EXTERNAL,
@@ -650,8 +1086,8 @@ class GeometryBuilder:
                             plot_l,
                             ext_t,
                             [r.id],
-                            exterior_side=PlotSide.FRONT,
-                            is_dashed=is_open_front,
+                            exterior_side=mapped_side,
+                            is_dashed=is_front_dashed,
                         )
                     elif seg.fixed == plot_l:
                         _add_wall(
@@ -663,7 +1099,7 @@ class GeometryBuilder:
                             plot_l,
                             threshold_t,
                             [r.id],
-                            exterior_side=PlotSide.FRONT,
+                            exterior_side=mapped_side,
                             is_dashed=True,
                         )
                     else:
@@ -671,7 +1107,9 @@ class GeometryBuilder:
                         if not uncovered:
                             continue
                         has_neighbor = _poly_on_other_side(room_polys_units, r.id, seg, ext_t)
-                        inset_t = ext_t if (plot_l - seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg)) else int_t
+                        co_side = _is_cutout_edge(seg)
+                        is_ext = (co_side is not None) or (plot_l - seg.fixed >= ext_t and not has_neighbor and _is_outdoor_pocket(seg))
+                        inset_t = ext_t if is_ext else int_t
                         for us, ue in uncovered:
                             _add_wall(
                                 WallKind.EXTERNAL if inset_t == ext_t else WallKind.INTERNAL,
@@ -682,24 +1120,55 @@ class GeometryBuilder:
                                 min(plot_l, seg.fixed + inset_t),
                                 inset_t,
                                 [r.id],
-                                exterior_side=PlotSide.FRONT if inset_t == ext_t else None,
-                                is_dashed=is_open_front,
+                                exterior_side=(co_side or mapped_side) if inset_t == ext_t else None,
+                                is_dashed=is_front_dashed,
                             )
 
-        # Seal small interior pockets between outer boundary walls on closed neighbor sides
-        open_sides = set(layout.open_sides)
-        for side, orient, fixed_lo, fixed_hi in (
-            (PlotSide.LEFT, "vertical", 0, ext_t),
-            (PlotSide.RIGHT, "vertical", plot_w - ext_t, plot_w),
-            (PlotSide.REAR, "horizontal", 0, ext_t),
+        # 3. Slanted / diagonal outer perimeter segments for non_orthogonal plots
+        if layout.plot_shape_kind == "non_orthogonal" and layout.plot_polygon and len(layout.plot_polygon) >= 3:
+            for p1, p2, ux, uy, nx, ny, seg_len, is_angled in _iter_plot_edges_u(layout.plot_polygon):
+                if not is_angled:
+                    continue
+                c1 = (p1[0] - nx * (0.5 * ext_t), p1[1] - ny * (0.5 * ext_t))
+                c2 = (p2[0] - nx * (0.5 * ext_t), p2[1] - ny * (0.5 * ext_t))
+                dom_c = ("right" if nx > 0 else "left") if abs(nx) >= abs(ny) else ("bottom" if ny > 0 else "top")
+                mapped_side = canvas_to_side[dom_c]
+                adj_rooms = [
+                    r.id
+                    for r in rooms
+                    if _room_span_on_edge_u(room_polys_units[r.id], p1, p2, ext_t) is not None
+                ]
+                _add_wall(
+                    WallKind.EXTERNAL,
+                    "angled",
+                    0,
+                    0,
+                    0,
+                    0,
+                    ext_t,
+                    adj_rooms,
+                    exterior_side=mapped_side,
+                    is_dashed=False,
+                    p1=c1,
+                    p2=c2,
+                    normal_vec=(nx, ny),
+                )
+
+        # Seal small interior pockets between outer boundary walls on closed neighbor sides (skipping cutouts)
+        for c_side, orient, fixed_lo, fixed_hi in (
+            ("left", "vertical", 0, ext_t),
+            ("right", "vertical", plot_w - ext_t, plot_w),
+            ("top", "horizontal", 0, ext_t),
+            ("bottom", "horizontal", plot_l - ext_t, plot_l),
         ):
-            if side in open_sides:
+            mapped_side = canvas_to_side[c_side]
+            if mapped_side in open_set or c_side == layout.front_edge:
                 continue
             ext_side_walls = sorted(
                 (
                     w
                     for w in walls
-                    if w.exterior_side == side
+                    if w.exterior_side == mapped_side
                     and w.orientation == orient
                     and (
                         w.x1 == fixed_lo and w.x2 == fixed_hi
@@ -727,9 +1196,13 @@ class GeometryBuilder:
                 if gap_e <= gap_s:
                     continue
                 if orient == "vertical":
-                    _add_wall(WallKind.EXTERNAL, "vertical", fixed_lo, gap_s, fixed_hi, gap_e, ext_t, [], exterior_side=side)
+                    if any(ex1 < fixed_hi and ex2 > fixed_lo and min(ey2, gap_e) > max(ey1, gap_s) for ex1, ey1, ex2, ey2 in cutouts):
+                        continue
+                    _add_wall(WallKind.EXTERNAL, "vertical", fixed_lo, gap_s, fixed_hi, gap_e, ext_t, [], exterior_side=mapped_side)
                 else:
-                    _add_wall(WallKind.EXTERNAL, "horizontal", gap_s, fixed_lo, gap_e, fixed_hi, ext_t, [], exterior_side=side)
+                    if any(ey1 < fixed_hi and ey2 > fixed_lo and min(ex2, gap_e) > max(ex1, gap_s) for ex1, ey1, ex2, ey2 in cutouts):
+                        continue
+                    _add_wall(WallKind.EXTERNAL, "horizontal", gap_s, fixed_lo, gap_e, fixed_hi, ext_t, [], exterior_side=mapped_side)
 
         return walls
 
@@ -917,6 +1390,7 @@ class GeometryBuilder:
         walls: list[WallSegment],
         doors: list[DoorOpening],
         room_segs: dict[str, list[_BoundarySeg]],
+        room_polys_units: dict[str, object] | None = None,
     ) -> tuple[list[WindowOpening], list[str]]:
         """Place windows/ventilators strictly on open_sides external walls or O.T.S. walls."""
         catalog = self.rules_engine.catalog
@@ -931,24 +1405,59 @@ class GeometryBuilder:
             used_spans.setdefault(d.wall_id, []).append(
                 (d.position_along_wall, d.position_along_wall + d.width)
             )
-        gate_info = select_main_gate_span_units(layout, catalog.style)
         front_open_types = set(catalog.solver_config.front_open_room_types)
-        if gate_info is not None:
-            gate_room, gx1_u, gx2_u, _, _ = gate_info
+        vec_gate = select_vector_main_gate(layout, catalog.style)
+        if vec_gate is not None:
+            gate_room = vec_gate["room"]
             if gate_room.type not in front_open_types:
+                gp1 = vec_gate["origin"]
+                gp2 = vec_gate["end_pt"]
+                gate_line = LineString([gp1, gp2]).buffer(layout.external_wall_thickness + 2.0)
                 for w in walls:
-                    if (
-                        w.orientation == "horizontal"
-                        and w.kind == WallKind.EXTERNAL
-                        and w.exterior_side == PlotSide.FRONT
-                        and gate_room.id in w.room_ids
-                        and w.x1 < gx2_u
-                        and w.x2 > gx1_u
-                    ):
-                        rel_s = max(0, gx1_u - w.x1 - ocfg.door_jamb_margin)
-                        rel_e = min(w.x2 - w.x1, gx2_u - w.x1 + ocfg.door_jamb_margin)
-                        if rel_e > rel_s:
-                            used_spans.setdefault(w.id, []).append((rel_s, rel_e))
+                    if w.kind != WallKind.EXTERNAL or w.exterior_side != PlotSide.FRONT or gate_room.id not in w.room_ids:
+                        continue
+                    if w.orientation == "angled" and w.p1 and w.p2:
+                        dx, dy = w.p2[0] - w.p1[0], w.p2[1] - w.p1[1]
+                        wlen = math.hypot(dx, dy)
+                        if wlen < 1.0:
+                            continue
+                        ux, uy = dx / wlen, dy / wlen
+                        if LineString([w.p1, w.p2]).buffer(w.thickness + 2.0).intersects(gate_line):
+                            t1 = (gp1[0] - w.p1[0]) * ux + (gp1[1] - w.p1[1]) * uy
+                            t2 = (gp2[0] - w.p1[0]) * ux + (gp2[1] - w.p1[1]) * uy
+                            rel_s = max(0, int(math.floor(min(t1, t2))) - ocfg.door_jamb_margin)
+                            rel_e = min(int(math.ceil(wlen)), int(math.ceil(max(t1, t2))) + ocfg.door_jamb_margin)
+                            if rel_e > rel_s:
+                                used_spans.setdefault(w.id, []).append((rel_s, rel_e))
+                    else:
+                        wbox = box(w.x1, w.y1, w.x2, w.y2)
+                        if wbox.intersects(gate_line):
+                            w_s = w.x1 if w.orientation == "horizontal" else w.y1
+                            g_vals = (gp1[0], gp2[0]) if w.orientation == "horizontal" else (gp1[1], gp2[1])
+                            rel_s = max(0, int(math.floor(min(g_vals))) - w_s - ocfg.door_jamb_margin)
+                            rel_e = min((w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1), int(math.ceil(max(g_vals))) - w_s + ocfg.door_jamb_margin)
+                            if rel_e > rel_s:
+                                used_spans.setdefault(w.id, []).append((rel_s, rel_e))
+        else:
+            gate_info = select_main_gate_span_units(layout, catalog.style)
+            if gate_info is not None:
+                gate_room, gs_u, ge_u, _, _ = gate_info
+                if gate_room.type not in front_open_types:
+                    gate_orient = "horizontal" if layout.front_edge in ("top", "bottom") else "vertical"
+                    for w in walls:
+                        w_s, w_e = (w.x1, w.x2) if gate_orient == "horizontal" else (w.y1, w.y2)
+                        if (
+                            w.orientation == gate_orient
+                            and w.kind == WallKind.EXTERNAL
+                            and w.exterior_side == PlotSide.FRONT
+                            and gate_room.id in w.room_ids
+                            and w_s < ge_u
+                            and w_e > gs_u
+                        ):
+                            rel_s = max(0, gs_u - w_s - ocfg.door_jamb_margin)
+                            rel_e = min(w_e - w_s, ge_u - w_s + ocfg.door_jamb_margin)
+                            if rel_e > rel_s:
+                                used_spans.setdefault(w.id, []).append((rel_s, rel_e))
 
         windows: list[WindowOpening] = []
         unplaced_required: list[str] = []
@@ -972,11 +1481,21 @@ class GeometryBuilder:
                     or any(other in vent_providers for other in w.room_ids if other != room.id)
                 )
             ]
+            if layout.plot_shape_kind == "non_orthogonal" and len(candidates) > 1:
+                rpoly = room_polys_units.get(room.id) if room_polys_units else None
+                def _cand_max_span(cand_w: WallSegment) -> float:
+                    sp_list = _room_spans_on_wall(cand_w, room_segs[room.id], room_poly=rpoly)
+                    return max((e - s for s, e in sp_list), default=0.0)
+                candidates.sort(key=_cand_max_span, reverse=True)
 
             placed = False
             for w in candidates:
-                wall_len = (w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1)
-                spans = _room_spans_on_wall(w, room_segs[room.id])
+                if w.orientation == "angled" and w.p1 is not None and w.p2 is not None:
+                    wall_len = int(math.floor(math.hypot(w.p2[0] - w.p1[0], w.p2[1] - w.p1[1])))
+                else:
+                    wall_len = (w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1)
+                rpoly = room_polys_units.get(room.id) if room_polys_units else None
+                spans = _room_spans_on_wall(w, room_segs[room.id], room_poly=rpoly)
                 if not spans:
                     continue
                 for seg_start, seg_end in sorted(spans, key=lambda sp: -(sp[1] - sp[0])):
@@ -1001,7 +1520,22 @@ class GeometryBuilder:
                         continue
                     used_spans.setdefault(w.id, []).append((pos, pos + win_w))
 
-                    if w.orientation == "horizontal":
+                    wp1: tuple[float, float] | None = None
+                    wp2: tuple[float, float] | None = None
+                    wnorm: tuple[float, float] | None = None
+                    if w.orientation == "angled" and w.p1 is not None and w.p2 is not None and wall_len > 0:
+                        f_len = math.hypot(w.p2[0] - w.p1[0], w.p2[1] - w.p1[1])
+                        ux = (w.p2[0] - w.p1[0]) / f_len
+                        uy = (w.p2[1] - w.p1[1]) / f_len
+                        wp1 = (round(w.p1[0] + ux * pos, 3), round(w.p1[1] + uy * pos, 3))
+                        wp2 = (round(w.p1[0] + ux * (pos + win_w), 3), round(w.p1[1] + uy * (pos + win_w), 3))
+                        wnorm = w.normal_vec
+                        half_t = 0.5 * max(1, w.thickness)
+                        wx1 = int(math.floor(min(wp1[0], wp2[0]) - half_t))
+                        wy1 = int(math.floor(min(wp1[1], wp2[1]) - half_t))
+                        wx2 = max(wx1 + 1, int(math.ceil(max(wp1[0], wp2[0]) + half_t)))
+                        wy2 = max(wy1 + 1, int(math.ceil(max(wp1[1], wp2[1]) + half_t)))
+                    elif w.orientation == "horizontal":
                         wx1, wy1, wx2, wy2 = w.x1 + pos, w.y1, w.x1 + pos + win_w, w.y2
                     else:
                         wx1, wy1, wx2, wy2 = w.x1, w.y1 + pos, w.x2, w.y1 + pos + win_w
@@ -1028,6 +1562,9 @@ class GeometryBuilder:
                             y1=wy1,
                             x2=wx2,
                             y2=wy2,
+                            p1=wp1,
+                            p2=wp2,
+                            normal_vec=wnorm,
                             room_id=room.id,
                             exterior_or_ots=other_open,
                             is_ventilator=is_vent,
@@ -1088,8 +1625,17 @@ def _shared_contact_on_wall(
 def _room_spans_on_wall(
     w: WallSegment,
     segs: list[_BoundarySeg],
+    room_poly=None,
 ) -> list[tuple[int, int]]:
-    """Return wall-local [start, end] spans where `segs` touch wall `w`."""
+    """Return wall-local [start, end] spans where `segs` or `room_poly` touch wall `w`."""
+    if w.orientation == "angled" and w.p1 is not None and w.p2 is not None and room_poly is not None:
+        sp = _room_span_on_edge_u(room_poly, w.p1, w.p2, max(1, w.thickness))
+        if sp is None:
+            return []
+        s_i = int(math.ceil(sp[0] + 1.0))
+        e_i = int(math.floor(sp[1] - 1.0))
+        return [(s_i, e_i)] if e_i > s_i else []
+
     w_start = w.x1 if w.orientation == "horizontal" else w.y1
     w_len = (w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1)
     w_t1, w_t2 = (w.y1, w.y2) if w.orientation == "horizontal" else (w.x1, w.x2)
@@ -1394,6 +1940,57 @@ def build_window_symbols(
     out: list[LinePrimitive | TextPrimitive] = []
 
     for win in windows:
+        if win.p1 is not None and win.p2 is not None:
+            px1, py1 = units_to_inches(win.p1[0]), units_to_inches(win.p1[1])
+            px2, py2 = units_to_inches(win.p2[0]), units_to_inches(win.p2[1])
+            wlen = math.hypot(px2 - px1, py2 - py1)
+            if wlen > 0.5:
+                ux, uy = (px2 - px1) / wlen, (py2 - py1) / wlen
+                nx, ny = win.normal_vec if win.normal_vec else (-uy, ux)
+                half_jamb = 4.5
+                for offset in (-1.0, 0.0, 1.0):
+                    out.append(
+                        LinePrimitive(
+                            px1 + nx * offset,
+                            py1 + ny * offset,
+                            px2 + nx * offset,
+                            py2 + ny * offset,
+                            stroke=st.window_color,
+                            stroke_width=st.window_stroke_width,
+                            layer="WINDOWS",
+                        )
+                    )
+                for jx, jy in ((px1, py1), (px2, py2)):
+                    out.append(
+                        LinePrimitive(
+                            jx - nx * half_jamb,
+                            jy - ny * half_jamb,
+                            jx + nx * half_jamb,
+                            jy + ny * half_jamb,
+                            stroke=st.window_jamb_color,
+                            stroke_width=st.window_stroke_width,
+                            layer="WINDOWS",
+                        )
+                    )
+                if show_tags:
+                    mx, my = 0.5 * (px1 + px2), 0.5 * (py1 + py2)
+                    other = room_map.get(win.exterior_or_ots) if (room_map and win.exterior_or_ots != "exterior") else None
+                    sign = -1.0 if (other is not None and other.type == RoomType.OTS) else 1.0
+                    tx, ty = mx + nx * (9.5 * sign), my + ny * (9.5 * sign)
+                    out.append(
+                        TextPrimitive(
+                            tx,
+                            ty,
+                            win.tag,
+                            font_size=st.tag_font_size,
+                            fill=st.label_color,
+                            rotate_deg=_upright_angle_deg(ux, uy),
+                            bold=True,
+                            layer="WINDOWS",
+                        )
+                    )
+            continue
+
         x1 = units_to_inches(win.x1)
         y1 = units_to_inches(win.y1)
         x2 = units_to_inches(win.x2)
@@ -1530,9 +2127,30 @@ def build_dimension_lines(
     tick = st.dim_tick_inches
     dim_font = min(14.0, max(9.0, min(pw, pl) * 0.03))
 
-    dy = -offset
-    out.append(LinePrimitive(0.0, 0.0, 0.0, dy - 6.0, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
-    out.append(LinePrimitive(pw, 0.0, pw, dy - 6.0, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
+    top_y_l, top_y_r = 0.0, 0.0
+    right_x_t, right_x_b = pw, pw
+    if geom.layout.plot_polygon and len(geom.layout.plot_polygon) >= 3:
+        pts_in = [(units_to_inches(x), units_to_inches(y)) for x, y in geom.layout.plot_polygon]
+        left_ys = [py for px, py in pts_in if abs(px) <= 1.5]
+        right_ys = [py for px, py in pts_in if abs(px - pw) <= 1.5]
+        top_xs = [px for px, py in pts_in if abs(py) <= 1.5]
+        bot_xs = [px for px, py in pts_in if abs(py - pl) <= 1.5]
+        if left_ys:
+            top_y_l = min(left_ys)
+        if right_ys:
+            top_y_r = min(right_ys)
+        if top_xs:
+            right_x_t = max(top_xs)
+        if bot_xs:
+            right_x_b = max(bot_xs)
+
+    dy = -offset - (
+        (st.main_gate_ramp_depth_inches + 26.0)
+        if (st.show_main_gate and geom.layout.front_edge == "top")
+        else 0.0
+    )
+    out.append(LinePrimitive(0.0, top_y_l, 0.0, dy - 6.0, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
+    out.append(LinePrimitive(pw, top_y_r, pw, dy - 6.0, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
     out.append(LinePrimitive(0.0, dy, pw, dy, stroke=st.dim_color, stroke_width=0.8, layer="DIMENSIONS"))
     out.append(LinePrimitive(-tick, dy + tick, tick, dy - tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
     out.append(LinePrimitive(pw - tick, dy + tick, pw + tick, dy - tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
@@ -1548,9 +2166,13 @@ def build_dimension_lines(
             )
         )
 
-    dx = pw + offset
-    out.append(LinePrimitive(pw, 0.0, dx + 6.0, 0.0, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
-    out.append(LinePrimitive(pw, pl, dx + 6.0, pl, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
+    dx = pw + offset + (
+        (st.main_gate_ramp_depth_inches + 22.0)
+        if (st.show_main_gate and geom.layout.front_edge == "right")
+        else 0.0
+    )
+    out.append(LinePrimitive(right_x_t, 0.0, dx + 6.0, 0.0, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
+    out.append(LinePrimitive(right_x_b, pl, dx + 6.0, pl, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
     out.append(LinePrimitive(dx, 0.0, dx, pl, stroke=st.dim_color, stroke_width=0.8, layer="DIMENSIONS"))
     out.append(LinePrimitive(dx - tick, tick, dx + tick, -tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
     out.append(LinePrimitive(dx - tick, pl + tick, dx + tick, pl - tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
@@ -1567,6 +2189,91 @@ def build_dimension_lines(
             )
         )
 
+        # Stepped segment dimension labels along cutout notches when irregular plot is active
+        for ex1_u, ey1_u, ex2_u, ey2_u in (geom.layout.exclusion_rects or []):
+            ex1_i, ey1_i = units_to_inches(ex1_u), units_to_inches(ey1_u)
+            ex2_i, ey2_i = units_to_inches(ex2_u), units_to_inches(ey2_u)
+            ew_u, eh_u = ex2_u - ex1_u, ey2_u - ey1_u
+            if ew_u <= 0 or eh_u <= 0:
+                continue
+            ew_i, eh_i = ex2_i - ex1_i, ey2_i - ey1_i
+            cut_font = max(7.0, dim_font * 0.85)
+            # Offset comfortably beyond external window 'W' tags (~9" off wall face) inside empty notch
+            off_y = min(max(18.0, eh_i * 0.22), 26.0, max(10.0, eh_i - 12.0))
+            off_x = min(max(18.0, ew_i * 0.22), 26.0, max(10.0, ew_i - 12.0))
+            s_tick = tick * 0.65
+            # Label horizontal interior wall of notch
+            if 0 < ey2_u < geom.layout.plot_length:
+                ly = ey2_i - off_y
+                out.append(LinePrimitive(ex1_i, ey2_i, ex1_i, ly - 4.0, stroke=st.dim_color, stroke_width=0.5, layer="DIMENSIONS"))
+                out.append(LinePrimitive(ex2_i, ey2_i, ex2_i, ly - 4.0, stroke=st.dim_color, stroke_width=0.5, layer="DIMENSIONS"))
+                out.append(LinePrimitive(ex1_i, ly, ex2_i, ly, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(LinePrimitive(ex1_i - s_tick, ly + s_tick, ex1_i + s_tick, ly - s_tick, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(LinePrimitive(ex2_i - s_tick, ly + s_tick, ex2_i + s_tick, ly - s_tick, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(TextPrimitive((ex1_i + ex2_i) / 2.0, ly - 5.0, format_imperial(ew_u, compact=True), font_size=cut_font, fill=st.dim_text_color, layer="DIMENSIONS"))
+            elif 0 < ey1_u < geom.layout.plot_length:
+                ly = ey1_i + off_y
+                out.append(LinePrimitive(ex1_i, ey1_i, ex1_i, ly + 4.0, stroke=st.dim_color, stroke_width=0.5, layer="DIMENSIONS"))
+                out.append(LinePrimitive(ex2_i, ey1_i, ex2_i, ly + 4.0, stroke=st.dim_color, stroke_width=0.5, layer="DIMENSIONS"))
+                out.append(LinePrimitive(ex1_i, ly, ex2_i, ly, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(LinePrimitive(ex1_i - s_tick, ly + s_tick, ex1_i + s_tick, ly - s_tick, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(LinePrimitive(ex2_i - s_tick, ly + s_tick, ex2_i + s_tick, ly - s_tick, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(TextPrimitive((ex1_i + ex2_i) / 2.0, ly + cut_font + 2.0, format_imperial(ew_u, compact=True), font_size=cut_font, fill=st.dim_text_color, layer="DIMENSIONS"))
+            # Label vertical step wall of notch
+            if 0 < ex2_u < geom.layout.plot_width:
+                lx = ex2_i - off_x
+                out.append(LinePrimitive(ex2_i, ey1_i, lx - 4.0, ey1_i, stroke=st.dim_color, stroke_width=0.5, layer="DIMENSIONS"))
+                out.append(LinePrimitive(ex2_i, ey2_i, lx - 4.0, ey2_i, stroke=st.dim_color, stroke_width=0.5, layer="DIMENSIONS"))
+                out.append(LinePrimitive(lx, ey1_i, lx, ey2_i, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(LinePrimitive(lx - s_tick, ey1_i + s_tick, lx + s_tick, ey1_i - s_tick, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(LinePrimitive(lx - s_tick, ey2_i + s_tick, lx + s_tick, ey2_i - s_tick, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(TextPrimitive(lx - 6.0, (ey1_i + ey2_i) / 2.0, format_imperial(eh_u, compact=True), font_size=cut_font, fill=st.dim_text_color, rotate_deg=-90.0, layer="DIMENSIONS"))
+            elif 0 < ex1_u < geom.layout.plot_width:
+                lx = ex1_i + off_x
+                out.append(LinePrimitive(ex1_i, ey1_i, lx + 4.0, ey1_i, stroke=st.dim_color, stroke_width=0.5, layer="DIMENSIONS"))
+                out.append(LinePrimitive(ex1_i, ey2_i, lx + 4.0, ey2_i, stroke=st.dim_color, stroke_width=0.5, layer="DIMENSIONS"))
+                out.append(LinePrimitive(lx, ey1_i, lx, ey2_i, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(LinePrimitive(lx - s_tick, ey1_i + s_tick, lx + s_tick, ey1_i - s_tick, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(LinePrimitive(lx - s_tick, ey2_i + s_tick, lx + s_tick, ey2_i - s_tick, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(TextPrimitive(lx + cut_font + 2.0, (ey1_i + ey2_i) / 2.0, format_imperial(eh_u, compact=True), font_size=cut_font, fill=st.dim_text_color, rotate_deg=-90.0, layer="DIMENSIONS"))
+
+        # Aligned outer dimension chains along angled perimeter walls
+        if geom.layout.plot_shape_kind == "non_orthogonal" and geom.layout.plot_polygon and len(geom.layout.plot_polygon) >= 3:
+            vec_gate = select_vector_main_gate(geom.layout, st)
+            cut_font = max(7.0, dim_font * 0.85)
+            s_tick = max(2.5, tick * 0.75)
+            for p1_u, p2_u, ux, uy, nx, ny, seg_len_u, is_angled in _iter_plot_edges_u(geom.layout.plot_polygon):
+                if not is_angled:
+                    continue
+                p1_i = (units_to_inches(p1_u[0]), units_to_inches(p1_u[1]))
+                p2_i = (units_to_inches(p2_u[0]), units_to_inches(p2_u[1]))
+                edge_off = 14.0
+                if vec_gate is not None and abs(vec_gate["edge_p1"][0] - p1_u[0]) < 1.0 and abs(vec_gate["edge_p1"][1] - p1_u[1]) < 1.0:
+                    edge_off = (st.main_gate_ramp_depth_inches if st.show_main_gate_ramp else 0.0) + 26.0
+                lp1 = (p1_i[0] + nx * edge_off, p1_i[1] + ny * edge_off)
+                lp2 = (p2_i[0] + nx * edge_off, p2_i[1] + ny * edge_off)
+                ext1 = (p1_i[0] + nx * (edge_off + 4.0), p1_i[1] + ny * (edge_off + 4.0))
+                ext2 = (p2_i[0] + nx * (edge_off + 4.0), p2_i[1] + ny * (edge_off + 4.0))
+                out.append(LinePrimitive(p1_i[0], p1_i[1], ext1[0], ext1[1], stroke=st.dim_color, stroke_width=0.5, layer="DIMENSIONS"))
+                out.append(LinePrimitive(p2_i[0], p2_i[1], ext2[0], ext2[1], stroke=st.dim_color, stroke_width=0.5, layer="DIMENSIONS"))
+                out.append(LinePrimitive(lp1[0], lp1[1], lp2[0], lp2[1], stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                # Slanted tick marks perpendicular to diagonal edge
+                tx_v, ty_v = (ux + nx) * (s_tick * 0.7), (uy + ny) * (s_tick * 0.7)
+                out.append(LinePrimitive(lp1[0] - tx_v, lp1[1] - ty_v, lp1[0] + tx_v, lp1[1] + ty_v, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                out.append(LinePrimitive(lp2[0] - tx_v, lp2[1] - ty_v, lp2[0] + tx_v, lp2[1] + ty_v, stroke=st.dim_color, stroke_width=0.7, layer="DIMENSIONS"))
+                mx, my = 0.5 * (lp1[0] + lp2[0]) + nx * (cut_font * 0.9), 0.5 * (lp1[1] + lp2[1]) + ny * (cut_font * 0.9)
+                out.append(
+                    TextPrimitive(
+                        mx,
+                        my,
+                        format_imperial(int(round(seg_len_u)), compact=True),
+                        font_size=cut_font,
+                        fill=st.dim_text_color,
+                        rotate_deg=_upright_angle_deg(ux, uy),
+                        layer="DIMENSIONS",
+                    )
+                )
+
     return out
 
 
@@ -1577,6 +2284,9 @@ def build_room_labels(
     gate_leaf_len: float = 0.0,
     doors: list[DoorOpening] | None = None,
     windows: list[WindowOpening] | None = None,
+    front_edge: str = "bottom",
+    gate_span: tuple[float, float] | None = None,
+    gate_vec: dict | None = None,
 ) -> list[TextPrimitive]:
     """Generate centered serif room labels auto-fitted inside clear room boundaries."""
     st = style or StyleConfig()
@@ -1593,6 +2303,41 @@ def build_room_labels(
         cy = (ry1 + ry2) / 2.0
         w_in = units_to_inches(r.width)
         h_in = units_to_inches(r.length)
+
+        rpoly_in = None
+        label_target = None
+        if r.polygon and len(r.polygon) >= 3:
+            cand_poly = _orient_poly(
+                Polygon([(units_to_inches(px), units_to_inches(py)) for px, py in r.polygon]),
+                1.0,
+            )
+            if cand_poly.is_valid and not cand_poly.is_empty:
+                rpoly_in = cand_poly
+                label_target = rpoly_in.buffer(-2.5)
+                if label_target.is_empty:
+                    label_target = rpoly_in
+                # Subtract inward Main Gate leaf sweep polygon when this room hosts a vector gate
+                if gate_vec is not None and gate_room_id == r.id and gate_leaf_len > 0.0:
+                    gox, goy = units_to_inches(gate_vec["origin"][0]), units_to_inches(gate_vec["origin"][1])
+                    gex, gey = units_to_inches(gate_vec["end_pt"][0]), units_to_inches(gate_vec["end_pt"][1])
+                    nx, ny = gate_vec["n_vec"]
+                    swing_zone = Polygon([
+                        (gox, goy),
+                        (gex, gey),
+                        (gex - nx * (gate_leaf_len + 4.0), gey - ny * (gate_leaf_len + 4.0)),
+                        (gox - nx * (gate_leaf_len + 4.0), goy - ny * (gate_leaf_len + 4.0)),
+                    ])
+                    cleared = label_target.difference(swing_zone)
+                    if not cleared.is_empty and cleared.area > label_target.area * 0.2:
+                        label_target = max(cleared.geoms, key=lambda g: g.area) if hasattr(cleared, "geoms") else cleared
+                pole = _shapely_polylabel(label_target, tolerance=0.5) if _shapely_polylabel is not None else label_target.representative_point()
+                cx, cy = float(pole.x), float(pole.y)
+                h_slice = label_target.intersection(LineString([(rx1 - 2.0, cy), (rx2 + 2.0, cy)]))
+                v_slice = label_target.intersection(LineString([(cx, ry1 - 2.0), (cx, ry2 + 2.0)]))
+                if not h_slice.is_empty and h_slice.length > 8.0:
+                    w_in = min(w_in, float(h_slice.length))
+                if not v_slice.is_empty and v_slice.length > 8.0:
+                    h_in = min(h_in, float(v_slice.length))
 
         # Nudge room labels in compact rooms clear of intruding inward door swings and O.T.S. window tags
         clear_w_in = w_in
@@ -1675,11 +2420,57 @@ def build_room_labels(
             height_cap * 0.95,
         )
 
-        # Keep front entrance room label cleanly above inward Main Gate swing arcs
-        if gate_room_id is not None and r.id == gate_room_id and gate_leaf_len > 0.0:
-            clear_h = h_in - min(h_in * 0.65, gate_leaf_len)
-            if clear_h >= font_sz * 2.8 and (cy + font_sz * 1.2) > (units_to_inches(r.y2) - gate_leaf_len):
-                cy = units_to_inches(r.y) + clear_h / 2.0
+        # Keep front entrance room label clear of inward Main Gate swing arcs on any front_edge
+        if gate_room_id is not None and r.id == gate_room_id and gate_leaf_len > 0.0 and rpoly_in is None:
+            if front_edge == "bottom":
+                clear_h = h_in - min(h_in * 0.65, gate_leaf_len)
+                if clear_h >= font_sz * 2.8 and (cy + font_sz * 1.2) > (ry2 - gate_leaf_len):
+                    cy = ry1 + clear_h / 2.0
+            elif front_edge == "top":
+                clear_h = h_in - min(h_in * 0.65, gate_leaf_len)
+                if clear_h >= font_sz * 2.8 and (cy - font_sz * 0.8) < (ry1 + gate_leaf_len):
+                    cy = ry2 - clear_h / 2.0
+            elif front_edge in ("left", "right") and gate_span is not None:
+                gs_in, ge_in = gate_span
+                top_free = max(0.0, gs_in - ry1)
+                bot_free = max(0.0, ry2 - ge_in)
+                if top_free >= font_sz * 2.6 or bot_free >= font_sz * 2.6:
+                    cy = (ry1 + gs_in) / 2.0 if top_free >= bot_free else (ge_in + ry2) / 2.0
+                else:
+                    clear_w = w_in - min(w_in * 0.65, gate_leaf_len)
+                    if clear_w >= font_sz * 3.0:
+                        cx = (rx2 - clear_w / 2.0) if front_edge == "left" else (rx1 + clear_w / 2.0)
+
+        # Ensure full 2-line text bounding box fits inside tapered/polygonal rooms without touching sloped walls or gate swing
+        if rpoly_in is not None:
+            safe_poly = rpoly_in.buffer(-2.5)
+            if safe_poly.is_empty:
+                safe_poly = rpoly_in
+            fit_polys = [label_target] if (label_target is not None and not label_target.is_empty) else []
+            fit_polys.append(safe_poly)
+            best_fit: tuple[float, float, float] | None = None
+            for target_p in fit_polys:
+                for scale in (1.0, 0.90, 0.80, 0.70, 0.60, 0.50, 0.42):
+                    tw = max(title_len * font_sz * 0.62, (dim_len * dim_sz * 0.58 if len(lines) > 1 else 0.0)) * scale
+                    top_h = font_sz * 1.15 * scale
+                    bot_h = (font_sz * 1.15 + dim_sz * 0.35 if len(lines) > 1 else font_sz * 0.55) * scale
+                    for dy_off in (0.0, 5.0, 10.0, 16.0, -5.0, -10.0):
+                        for dx_off in (0.0, -6.0, -12.0, 6.0, 12.0):
+                            tx, ty = cx + dx_off, cy + dy_off
+                            tbox = box(tx - 0.5 * tw, ty - top_h, tx + 0.5 * tw, ty + bot_h)
+                            if target_p.covers(tbox):
+                                best_fit = (scale, tx, ty)
+                                break
+                        if best_fit is not None:
+                            break
+                    if best_fit is not None:
+                        break
+                if best_fit is not None:
+                    break
+            if best_fit is not None:
+                sc_fit, cx, cy = best_fit
+                font_sz *= sc_fit
+                dim_sz *= sc_fit
 
         if len(lines) == 1:
             out.append(TextPrimitive(cx, cy + font_sz * 0.35, lines[0], font_size=font_sz, fill=st.label_color, layer="LABELS"))
@@ -1712,10 +2503,13 @@ def build_extra_cad_symbols(
 
     if geom.layout.title:
         title_font = min(st.title_font_max, max(st.title_font_min, min(pw, pl) * 0.04))
+        title_y = -42.0
+        if st.show_main_gate and geom.layout.front_edge == "top":
+            title_y = -(st.main_gate_ramp_depth_inches if st.show_main_gate_ramp else 0.0) - 48.0
         out.append(
             TextPrimitive(
                 pw / 2.0,
-                -42.0,
+                title_y,
                 geom.layout.title.upper(),
                 font_size=title_font,
                 fill=st.label_color,
@@ -1726,7 +2520,13 @@ def build_extra_cad_symbols(
 
     extra_footer_drop = _add_main_gate_and_ramp(geom, st, out)
 
-    area_sqft = units_to_sqft(geom.layout.plot_width, geom.layout.plot_length)
+    if geom.layout.plot_polygon and len(geom.layout.plot_polygon) >= 3:
+        poly_ft = Polygon(
+            [(units_to_inches(x) / 12.0, units_to_inches(y) / 12.0) for x, y in geom.layout.plot_polygon]
+        )
+        area_sqft = int(round(poly_ft.area)) if (poly_ft.is_valid and poly_ft.area > 0) else units_to_sqft(geom.layout.plot_width, geom.layout.plot_length)
+    else:
+        area_sqft = units_to_sqft(geom.layout.plot_width, geom.layout.plot_length)
     footer_font = min(st.footer_font_max, max(st.footer_font_min, min(pw, pl) * 0.03))
     out.append(
         TextPrimitive(
@@ -1746,18 +2546,24 @@ def _select_main_gate_geometry(
     geom: GeometryModel,
     st: StyleConfig,
 ) -> tuple[SolvedRoom, float, float, float, float, float, float] | None:
-    """Resolve front Main Gate room and (gx1, gx2, gy, gate_w, leaf_len, pillar) in inches."""
+    """Resolve front Main Gate room and (gs, ge, anchor, gate_w, leaf_len, pillar) in inches."""
     gate_units = select_main_gate_span_units(geom.layout, st)
     if gate_units is None:
         return None
-    gate_room, gx1_u, gx2_u, gate_w_u, pillar_u = gate_units
-    pl = units_to_inches(geom.layout.plot_length)
+    gate_room, gs_u, ge_u, gate_w_u, pillar_u = gate_units
+    fe = geom.layout.front_edge
+    if fe == "bottom":
+        anchor = units_to_inches(geom.layout.plot_length)
+    elif fe in ("top", "left"):
+        anchor = 0.0
+    else:
+        anchor = units_to_inches(geom.layout.plot_width)
     gate_w = units_to_inches(gate_w_u)
     return (
         gate_room,
-        units_to_inches(gx1_u),
-        units_to_inches(gx2_u),
-        pl,
+        units_to_inches(gs_u),
+        units_to_inches(ge_u),
+        anchor,
         gate_w,
         gate_w / 2.0,
         units_to_inches(pillar_u),
@@ -1769,54 +2575,235 @@ def _add_main_gate_and_ramp(
     st: StyleConfig,
     out: list[LinePrimitive | ArcPrimitive | TextPrimitive],
 ) -> float:
-    """Draw front Main Gate (pillars + double-leaf inward swing) and driveway Ramp; return footer Y offset."""
+    """Draw Main Gate (pillars + inward swing) and Ramp on any `front_edge` or slanted wall."""
+    vec_gate = select_vector_main_gate(geom.layout, st)
+    if vec_gate is not None:
+        ox, oy = units_to_inches(vec_gate["origin"][0]), units_to_inches(vec_gate["origin"][1])
+        ux, uy = vec_gate["u_vec"]
+        nx, ny = vec_gate["n_vec"]
+        ix, iy = -nx, -ny
+        gate_w = units_to_inches(vec_gate["gate_w_u"])
+        leaf_len = gate_w * 0.5
+        pillar = units_to_inches(vec_gate["pillar_u"])
+
+        def _pt(t: float, out_d: float) -> tuple[float, float]:
+            return (ox + ux * t + nx * out_d, oy + uy * t + ny * out_d)
+
+        # Two boundary pillars flanking the gate opening
+        for t0, t1 in ((-pillar, 0.0), (gate_w, gate_w + pillar)):
+            c00 = _pt(t0, 0.0)
+            c10 = _pt(t1, 0.0)
+            c11 = _pt(t1, -pillar)
+            c01 = _pt(t0, -pillar)
+            for a, b in ((c00, c10), (c10, c11), (c11, c01), (c01, c00)):
+                out.append(LinePrimitive(a[0], a[1], b[0], b[1], stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+
+        # Double-leaf inward gate swing arcs (cross product ensures valid Y-down SVG sweep direction)
+        cross = ux * iy - uy * ix
+        sweep_1 = 0 if cross > 0 else 1
+        sweep_2 = 1 if cross > 0 else 0
+        h1 = _pt(0.0, 0.0)
+        tip1 = _pt(0.0, -leaf_len)
+        mid_pt = _pt(leaf_len, 0.0)
+        h2 = _pt(gate_w, 0.0)
+        tip2 = _pt(gate_w, -leaf_len)
+
+        out.append(LinePrimitive(h1[0], h1[1], tip1[0], tip1[1], stroke=st.main_gate_arc_color, stroke_width=st.door_leaf_width, layer="DOORS"))
+        out.append(ArcPrimitive(center_x=h1[0], center_y=h1[1], start_x=tip1[0], start_y=tip1[1], end_x=mid_pt[0], end_y=mid_pt[1], radius=leaf_len, sweep_flag=sweep_1, stroke=st.main_gate_arc_color, stroke_width=st.door_arc_width, layer="DOORS"))
+        out.append(LinePrimitive(h2[0], h2[1], tip2[0], tip2[1], stroke=st.main_gate_arc_color, stroke_width=st.door_leaf_width, layer="DOORS"))
+        out.append(ArcPrimitive(center_x=h2[0], center_y=h2[1], start_x=tip2[0], start_y=tip2[1], end_x=mid_pt[0], end_y=mid_pt[1], radius=leaf_len, sweep_flag=sweep_2, stroke=st.main_gate_arc_color, stroke_width=st.door_arc_width, layer="DOORS"))
+
+        deg = _upright_angle_deg(ux, uy)
+        ramp_d = 0.0
+        if st.show_main_gate_ramp and st.main_gate_ramp_depth_inches > 0:
+            ramp_d = st.main_gate_ramp_depth_inches
+            r00, r10 = _pt(0.0, 0.0), _pt(gate_w, 0.0)
+            r01, r11 = _pt(0.0, ramp_d), _pt(gate_w, ramp_d)
+            out.append(LinePrimitive(r00[0], r00[1], r01[0], r01[1], stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+            out.append(LinePrimitive(r10[0], r10[1], r11[0], r11[1], stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+            out.append(LinePrimitive(r01[0], r01[1], r11[0], r11[1], stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+
+            step = max(4.0, st.main_gate_ramp_step_inches)
+            dist = step
+            while dist < ramp_d - 2.0:
+                s0, s1 = _pt(1.5, dist), _pt(gate_w - 1.5, dist)
+                out.append(LinePrimitive(s0[0], s0[1], s1[0], s1[1], stroke=st.main_gate_ramp_color, stroke_width=0.45, dasharray="3,3", layer="EXTRAS"))
+                dist += step
+
+            arr_s = _pt(leaf_len, ramp_d - 4.0)
+            arr_e = _pt(leaf_len, 4.0)
+            hl = _pt(leaf_len - 3.5, 10.0)
+            hr = _pt(leaf_len + 3.5, 10.0)
+            out.append(LinePrimitive(arr_s[0], arr_s[1], arr_e[0], arr_e[1], stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+            out.append(LinePrimitive(hl[0], hl[1], arr_e[0], arr_e[1], stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+            out.append(LinePrimitive(hr[0], hr[1], arr_e[0], arr_e[1], stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+
+            ramp_font = min(8.0, max(5.5, gate_w * 0.07))
+            ramp_dx = max(11.0, gate_w * 0.22)
+            parts = st.main_gate_ramp_label.split(None, 1)
+            if len(parts) == 2:
+                rl = _pt(leaf_len - ramp_dx, ramp_d * 0.5)
+                rr = _pt(leaf_len + ramp_dx, ramp_d * 0.5)
+                out.append(TextPrimitive(rl[0], rl[1], parts[0], font_size=ramp_font, fill=st.main_gate_color, rotate_deg=deg, bold=True, layer="LABELS"))
+                out.append(TextPrimitive(rr[0], rr[1], parts[1], font_size=ramp_font, fill=st.main_gate_color, rotate_deg=deg, bold=True, layer="LABELS"))
+            else:
+                rm = _pt(leaf_len, ramp_d * 0.5)
+                out.append(TextPrimitive(rm[0], rm[1], st.main_gate_ramp_label, font_size=ramp_font, fill=st.main_gate_color, rotate_deg=deg, bold=True, layer="LABELS"))
+
+        gate_font = min(9.5, max(6.5, gate_w * 0.08))
+        lbl = _pt(leaf_len, ramp_d + 13.0)
+        out.append(TextPrimitive(lbl[0], lbl[1], st.main_gate_label, font_size=gate_font, fill=st.label_color, rotate_deg=deg, bold=True, layer="LABELS"))
+        return (ramp_d + st.footer_gate_clearance_inches) if ny > 0.35 else 0.0
+
     gate_geom = _select_main_gate_geometry(geom, st)
     if gate_geom is None:
         return 0.0
 
-    gate_room, gx1, gx2, gy, gate_w, leaf_len, pillar = gate_geom
-    rx1 = units_to_inches(gate_room.x)
-    rx2 = units_to_inches(gate_room.x2)
-    mid_x = (gx1 + gx2) / 2.0
+    gate_room, gs, ge, anchor, gate_w, leaf_len, pillar = gate_geom
+    fe = geom.layout.front_edge
+    mid_pos = (gs + ge) / 2.0
 
-    # Gate pillars at jambs
-    p_l = max(rx1, gx1 - pillar)
-    p_r = min(rx2, gx2 + pillar)
-    for px1, px2 in ((p_l, gx1), (gx2, p_r)):
-        if px2 - px1 > 0.5:
-            out.append(LinePrimitive(px1, gy - pillar, px2, gy - pillar, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
-            out.append(LinePrimitive(px1, gy, px2, gy, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
-            out.append(LinePrimitive(px1, gy - pillar, px1, gy, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
-            out.append(LinePrimitive(px2, gy - pillar, px2, gy, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+    if fe in ("top", "bottom"):
+        rx1 = units_to_inches(gate_room.x)
+        rx2 = units_to_inches(gate_room.x2)
+        inward_sign = 1.0 if fe == "top" else -1.0
+        outward_sign = -inward_sign
+        py_in = anchor + inward_sign * pillar
+        gy = anchor
 
-    # Double-leaf inward gate panels + 90-degree swing arcs
-    out.append(LinePrimitive(gx1, gy, gx1, gy - leaf_len, stroke=st.main_gate_arc_color, stroke_width=st.door_leaf_width, layer="DOORS"))
+        p_l = max(rx1, gs - pillar)
+        p_r = min(rx2, ge + pillar)
+        for px1, px2 in ((p_l, gs), (ge, p_r)):
+            if px2 - px1 > 0.5:
+                y_lo, y_hi = min(gy, py_in), max(gy, py_in)
+                out.append(LinePrimitive(px1, y_lo, px2, y_lo, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+                out.append(LinePrimitive(px1, y_hi, px2, y_hi, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+                out.append(LinePrimitive(px1, y_lo, px1, y_hi, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+                out.append(LinePrimitive(px2, y_lo, px2, y_hi, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+
+        tip_y = gy + inward_sign * leaf_len
+        out.append(LinePrimitive(gs, gy, gs, tip_y, stroke=st.main_gate_arc_color, stroke_width=st.door_leaf_width, layer="DOORS"))
+        out.append(
+            ArcPrimitive(
+                center_x=gs,
+                center_y=gy,
+                start_x=gs,
+                start_y=tip_y,
+                end_x=mid_pos,
+                end_y=gy,
+                radius=leaf_len,
+                sweep_flag=0 if fe == "top" else 1,
+                stroke=st.main_gate_arc_color,
+                stroke_width=st.door_arc_width,
+                layer="DOORS",
+            )
+        )
+        out.append(LinePrimitive(ge, gy, ge, tip_y, stroke=st.main_gate_arc_color, stroke_width=st.door_leaf_width, layer="DOORS"))
+        out.append(
+            ArcPrimitive(
+                center_x=ge,
+                center_y=gy,
+                start_x=ge,
+                start_y=tip_y,
+                end_x=mid_pos,
+                end_y=gy,
+                radius=leaf_len,
+                sweep_flag=1 if fe == "top" else 0,
+                stroke=st.main_gate_arc_color,
+                stroke_width=st.door_arc_width,
+                layer="DOORS",
+            )
+        )
+
+        ramp_d = 0.0
+        if st.show_main_gate_ramp and st.main_gate_ramp_depth_inches > 0:
+            ramp_d = st.main_gate_ramp_depth_inches
+            ry_end = gy + outward_sign * ramp_d
+            out.append(LinePrimitive(gs, gy, gs, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+            out.append(LinePrimitive(ge, gy, ge, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+            out.append(LinePrimitive(gs, ry_end, ge, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+
+            step = max(4.0, st.main_gate_ramp_step_inches)
+            dist = step
+            while dist < ramp_d - 2.0:
+                yl = gy + outward_sign * dist
+                out.append(LinePrimitive(gs + 1.5, yl, ge - 1.5, yl, stroke=st.main_gate_ramp_color, stroke_width=0.45, dasharray="3,3", layer="EXTRAS"))
+                dist += step
+
+            arr_y1 = ry_end - outward_sign * 4.0
+            arr_y2 = gy + outward_sign * 4.0
+            out.append(LinePrimitive(mid_pos, arr_y1, mid_pos, arr_y2, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+            head_y = arr_y2 + outward_sign * 6.0
+            out.append(LinePrimitive(mid_pos - 3.5, head_y, mid_pos, arr_y2, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+            out.append(LinePrimitive(mid_pos + 3.5, head_y, mid_pos, arr_y2, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+
+            ramp_font = min(8.0, max(5.5, gate_w * 0.07))
+            ramp_mid_y = (gy + ry_end) / 2.0 + ramp_font * 0.35
+            ramp_lbl_dx = max(11.0, gate_w * 0.20)
+            parts = st.main_gate_ramp_label.split(None, 1)
+            if len(parts) == 2:
+                out.append(TextPrimitive(mid_pos - ramp_lbl_dx, ramp_mid_y, parts[0], font_size=ramp_font, fill=st.main_gate_color, bold=True, layer="LABELS"))
+                out.append(TextPrimitive(mid_pos + ramp_lbl_dx, ramp_mid_y, parts[1], font_size=ramp_font, fill=st.main_gate_color, bold=True, layer="LABELS"))
+            else:
+                out.append(TextPrimitive(mid_pos - ramp_lbl_dx, ramp_mid_y, st.main_gate_ramp_label, font_size=ramp_font, fill=st.main_gate_color, bold=True, layer="LABELS"))
+        else:
+            arr_out = gy + outward_sign * 10.0
+            arr_in = gy + inward_sign * 8.0
+            out.append(LinePrimitive(mid_pos, arr_out, mid_pos, arr_in, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
+            out.append(LinePrimitive(mid_pos - 3.5, arr_in - inward_sign * 6.0, mid_pos, arr_in, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
+            out.append(LinePrimitive(mid_pos + 3.5, arr_in - inward_sign * 6.0, mid_pos, arr_in, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
+
+        gate_font = min(9.5, max(6.5, gate_w * 0.08))
+        label_y = gy + outward_sign * (ramp_d + 13.0)
+        out.append(TextPrimitive(mid_pos, label_y, st.main_gate_label, font_size=gate_font, fill=st.label_color, bold=True, layer="LABELS"))
+        return (ramp_d + st.footer_gate_clearance_inches) if fe == "bottom" else 0.0
+
+    # Vertical front_edge ("left" or "right")
+    ry1 = units_to_inches(gate_room.y)
+    ry2 = units_to_inches(gate_room.y2)
+    inward_sign = 1.0 if fe == "left" else -1.0
+    outward_sign = -inward_sign
+    gx = anchor
+    px_in = anchor + inward_sign * pillar
+
+    p_t = max(ry1, gs - pillar)
+    p_b = min(ry2, ge + pillar)
+    for py1, py2 in ((p_t, gs), (ge, p_b)):
+        if py2 - py1 > 0.5:
+            x_lo, x_hi = min(gx, px_in), max(gx, px_in)
+            out.append(LinePrimitive(x_lo, py1, x_hi, py1, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+            out.append(LinePrimitive(x_lo, py2, x_hi, py2, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+            out.append(LinePrimitive(x_lo, py1, x_lo, py2, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+            out.append(LinePrimitive(x_hi, py1, x_hi, py2, stroke=st.main_gate_color, stroke_width=1.1, layer="SYMBOLS"))
+
+    tip_x = gx + inward_sign * leaf_len
+    out.append(LinePrimitive(gx, gs, tip_x, gs, stroke=st.main_gate_arc_color, stroke_width=st.door_leaf_width, layer="DOORS"))
     out.append(
         ArcPrimitive(
-            center_x=gx1,
-            center_y=gy,
-            start_x=gx1,
-            start_y=gy - leaf_len,
-            end_x=mid_x,
-            end_y=gy,
+            center_x=gx,
+            center_y=gs,
+            start_x=tip_x,
+            start_y=gs,
+            end_x=gx,
+            end_y=mid_pos,
             radius=leaf_len,
-            sweep_flag=1,
+            sweep_flag=1 if fe == "left" else 0,
             stroke=st.main_gate_arc_color,
             stroke_width=st.door_arc_width,
             layer="DOORS",
         )
     )
-    out.append(LinePrimitive(gx2, gy, gx2, gy - leaf_len, stroke=st.main_gate_arc_color, stroke_width=st.door_leaf_width, layer="DOORS"))
+    out.append(LinePrimitive(gx, ge, tip_x, ge, stroke=st.main_gate_arc_color, stroke_width=st.door_leaf_width, layer="DOORS"))
     out.append(
         ArcPrimitive(
-            center_x=gx2,
-            center_y=gy,
-            start_x=gx2,
-            start_y=gy - leaf_len,
-            end_x=mid_x,
-            end_y=gy,
+            center_x=gx,
+            center_y=ge,
+            start_x=tip_x,
+            start_y=ge,
+            end_x=gx,
+            end_y=mid_pos,
             radius=leaf_len,
-            sweep_flag=0,
+            sweep_flag=0 if fe == "left" else 1,
             stroke=st.main_gate_arc_color,
             stroke_width=st.door_arc_width,
             layer="DOORS",
@@ -1826,55 +2813,56 @@ def _add_main_gate_and_ramp(
     ramp_d = 0.0
     if st.show_main_gate_ramp and st.main_gate_ramp_depth_inches > 0:
         ramp_d = st.main_gate_ramp_depth_inches
-        ry_end = gy + ramp_d
-        # Ramp side kerbs and road base
-        out.append(LinePrimitive(gx1, gy, gx1, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
-        out.append(LinePrimitive(gx2, gy, gx2, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
-        out.append(LinePrimitive(gx1, ry_end, gx2, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+        rx_end = gx + outward_sign * ramp_d
+        out.append(LinePrimitive(gx, gs, rx_end, gs, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+        out.append(LinePrimitive(gx, ge, rx_end, ge, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
+        out.append(LinePrimitive(rx_end, gs, rx_end, ge, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
 
-        # Subtle ramp slope lines
         step = max(4.0, st.main_gate_ramp_step_inches)
-        y_line = gy + step
-        while y_line < ry_end - 2.0:
-            out.append(LinePrimitive(gx1 + 1.5, y_line, gx2 - 1.5, y_line, stroke=st.main_gate_ramp_color, stroke_width=0.45, dasharray="3,3", layer="EXTRAS"))
-            y_line += step
+        dist = step
+        while dist < ramp_d - 2.0:
+            xl = gx + outward_sign * dist
+            out.append(LinePrimitive(xl, gs + 1.5, xl, ge - 1.5, stroke=st.main_gate_ramp_color, stroke_width=0.45, dasharray="3,3", layer="EXTRAS"))
+            dist += step
 
-        # Upward slope arrow (road -> porch)
-        arr_y1 = ry_end - 4.0
-        arr_y2 = gy + 4.0
-        out.append(LinePrimitive(mid_x, arr_y1, mid_x, arr_y2, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
-        out.append(LinePrimitive(mid_x - 3.5, arr_y2 + 6.0, mid_x, arr_y2, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
-        out.append(LinePrimitive(mid_x + 3.5, arr_y2 + 6.0, mid_x, arr_y2, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+        arr_x1 = rx_end - outward_sign * 4.0
+        arr_x2 = gx + outward_sign * 4.0
+        out.append(LinePrimitive(arr_x1, mid_pos, arr_x2, mid_pos, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+        head_x = arr_x2 + outward_sign * 6.0
+        out.append(LinePrimitive(head_x, mid_pos - 3.5, arr_x2, mid_pos, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
+        out.append(LinePrimitive(head_x, mid_pos + 3.5, arr_x2, mid_pos, stroke=st.main_gate_color, stroke_width=0.95, layer="SYMBOLS"))
 
         ramp_font = min(8.0, max(5.5, gate_w * 0.07))
-        ramp_mid_y = (gy + ry_end) / 2.0 + ramp_font * 0.35
-        ramp_lbl_dx = max(11.0, gate_w * 0.20)
+        ramp_mid_x = (gx + rx_end) / 2.0
+        ramp_lbl_dy = max(12.0, gate_w * 0.22)
         parts = st.main_gate_ramp_label.split(None, 1)
         if len(parts) == 2:
-            out.append(TextPrimitive(mid_x - ramp_lbl_dx, ramp_mid_y, parts[0], font_size=ramp_font, fill=st.main_gate_color, bold=True, layer="LABELS"))
-            out.append(TextPrimitive(mid_x + ramp_lbl_dx, ramp_mid_y, parts[1], font_size=ramp_font, fill=st.main_gate_color, bold=True, layer="LABELS"))
+            out.append(TextPrimitive(ramp_mid_x, mid_pos - ramp_lbl_dy, parts[0], font_size=ramp_font, fill=st.main_gate_color, rotate_deg=-90.0, bold=True, layer="LABELS"))
+            out.append(TextPrimitive(ramp_mid_x, mid_pos + ramp_lbl_dy, parts[1], font_size=ramp_font, fill=st.main_gate_color, rotate_deg=-90.0, bold=True, layer="LABELS"))
         else:
-            out.append(TextPrimitive(mid_x - ramp_lbl_dx, ramp_mid_y, st.main_gate_ramp_label, font_size=ramp_font, fill=st.main_gate_color, bold=True, layer="LABELS"))
+            out.append(TextPrimitive(ramp_mid_x, mid_pos, st.main_gate_ramp_label, font_size=ramp_font, fill=st.main_gate_color, rotate_deg=-90.0, bold=True, layer="LABELS"))
     else:
-        # Inward entry arrow when ramp is disabled
-        out.append(LinePrimitive(mid_x, gy + 10.0, mid_x, gy - 8.0, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
-        out.append(LinePrimitive(mid_x - 3.5, gy - 2.0, mid_x, gy - 8.0, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
-        out.append(LinePrimitive(mid_x + 3.5, gy - 2.0, mid_x, gy - 8.0, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
+        arr_out = gx + outward_sign * 10.0
+        arr_in = gx + inward_sign * 8.0
+        out.append(LinePrimitive(arr_out, mid_pos, arr_in, mid_pos, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
+        out.append(LinePrimitive(arr_in - inward_sign * 6.0, mid_pos - 3.5, arr_in, mid_pos, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
+        out.append(LinePrimitive(arr_in - inward_sign * 6.0, mid_pos + 3.5, arr_in, mid_pos, stroke=st.main_gate_color, stroke_width=0.9, layer="SYMBOLS"))
 
     gate_font = min(9.5, max(6.5, gate_w * 0.08))
-    label_y = gy + ramp_d + 13.0
+    label_x = gx + outward_sign * (ramp_d + 13.0)
     out.append(
         TextPrimitive(
-            mid_x,
-            label_y,
+            label_x,
+            mid_pos,
             st.main_gate_label,
             font_size=gate_font,
             fill=st.label_color,
+            rotate_deg=-90.0,
             bold=True,
             layer="LABELS",
         )
     )
-    return ramp_d + st.footer_gate_clearance_inches
+    return 0.0
 
 
 def build_all_symbols(
@@ -1884,9 +2872,16 @@ def build_all_symbols(
 ) -> SymbolBundle:
     """Assemble complete symbol layers from a finalized GeometryModel."""
     st = style or StyleConfig()
-    gate_geom = _select_main_gate_geometry(geom, st)
-    gate_room_id = gate_geom[0].id if gate_geom is not None else None
-    gate_leaf_len = gate_geom[5] if gate_geom is not None else 0.0
+    vec_gate = select_vector_main_gate(geom.layout, st)
+    if vec_gate is not None:
+        gate_room_id = vec_gate["room"].id
+        gate_leaf_len = units_to_inches(vec_gate["gate_w_u"]) * 0.5
+        gate_span = None
+    else:
+        gate_geom = _select_main_gate_geometry(geom, st)
+        gate_room_id = gate_geom[0].id if gate_geom is not None else None
+        gate_leaf_len = gate_geom[5] if gate_geom is not None else 0.0
+        gate_span = (gate_geom[1], gate_geom[2]) if gate_geom is not None else None
     room_map = {r.id: r for r in geom.layout.rooms}
     return SymbolBundle(
         doors=build_door_symbols(geom.doors, style=st, show_tags=show_tags, room_map=room_map),
@@ -1900,6 +2895,9 @@ def build_all_symbols(
             gate_leaf_len=gate_leaf_len,
             doors=geom.doors,
             windows=geom.windows,
+            front_edge=geom.layout.front_edge,
+            gate_span=gate_span,
+            gate_vec=vec_gate,
         ),
         extras=build_extra_cad_symbols(geom, style=st),
     )
@@ -1968,6 +2966,19 @@ class SVGRenderer:
         # Dashed threshold / overhang walls
         for w in geom.walls:
             if not w.is_dashed:
+                continue
+            if w.orientation == "angled" and w.p1 is not None and w.p2 is not None:
+                d.append(
+                    draw.Line(
+                        units_to_inches(w.p1[0]),
+                        units_to_inches(w.p1[1]),
+                        units_to_inches(w.p2[0]),
+                        units_to_inches(w.p2[1]),
+                        stroke=st.dashed_wall_color,
+                        stroke_width=st.dashed_wall_width,
+                        stroke_dasharray=st.dashed_wall_pattern,
+                    )
+                )
                 continue
             x1 = units_to_inches(w.x1)
             y1 = units_to_inches(w.y1)

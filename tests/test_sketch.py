@@ -288,8 +288,9 @@ class TestSketchRectificationAndPipeline(unittest.TestCase):
         pipeline = FloorPlanPipeline()
         result = pipeline.run(spec)
         room_map = {r.id: r for r in result.layout.rooms}
-        # Porch must now be rotated to the bottom FRONT edge and host the MAIN GATE
-        self.assertEqual(room_map["porch"].y2, result.layout.plot_length)
+        # Native orientation preserved: Porch stays at TOP (y == 0) with front_edge="top" and hosts MAIN GATE
+        self.assertEqual(result.layout.front_edge, "top")
+        self.assertEqual(room_map["porch"].y, 0)
         extra_texts = [getattr(item, "text", None) for item in result.symbols.extras]
         self.assertIn("MAIN GATE", extra_texts)
         self.assertIn("MAIN GATE", result.svg_drawing.as_svg())

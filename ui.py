@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 import uuid
 
 import cairosvg
+from shapely.geometry import Polygon
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
@@ -30,6 +31,7 @@ from src.core.models import (
     ValidationGateError,
     format_imperial,
     room_to_payload,
+    units_to_inches,
     units_to_sqft,
 )
 from src.core.rules import (
@@ -67,24 +69,38 @@ def _get_plan(plan_id: str | None) -> tuple[PipelineResult, dict[str, Any]] | No
         return _PLAN_CACHE[latest_key]
 
 
+def _effective_plot_area_units(layout: Any) -> float:
+    """Return actual enclosed plot area in squared half-inch units (excluding empty cutouts)."""
+    if getattr(layout, "plot_polygon", None) and len(layout.plot_polygon) >= 3:
+        poly = Polygon(layout.plot_polygon)
+        if poly.is_valid and poly.area > 0:
+            return float(poly.area)
+    return float(max(1, layout.plot_width * layout.plot_length))
+
+
 def _build_plan_summary(result: PipelineResult, elapsed_sec: float) -> dict[str, Any]:
     """Serialize solved layout details in genFloormap's structured JSON format."""
     layout = result.layout
     geom = result.artifacts.model
     rooms_out = [room_to_payload(room) for room in layout.rooms]
-    fill_pct = round(
-        100.0
-        * sum(rc.width * rc.length for r in layout.rooms for rc in r.all_rects)
-        / max(1, layout.plot_width * layout.plot_length),
-        1,
+    plot_area_u = _effective_plot_area_units(layout)
+    area_sqft = round(plot_area_u / (24.0 * 24.0), 2)
+    room_area_sum = sum(
+        float(Polygon(r.polygon).area)
+        if (getattr(r, "polygon", None) and len(r.polygon) >= 3)
+        else float(sum(rc.width * rc.length for rc in r.all_rects))
+        for r in layout.rooms
     )
-    return {
+    fill_pct = round(100.0 * room_area_sum / max(1.0, plot_area_u), 1)
+    summary: dict[str, Any] = {
         "ok": True,
         "plot": f"{format_imperial(layout.plot_width, compact=True)} × {format_imperial(layout.plot_length, compact=True)}",
-        "area_sqft": round(units_to_sqft(layout.plot_width, layout.plot_length), 2),
+        "area_sqft": area_sqft,
         "utilization_pct": fill_pct,
         "elapsed_sec": round(elapsed_sec, 2),
         "open_sides": [s.value for s in layout.open_sides],
+        "front_edge": layout.front_edge,
+        "plot_shape_kind": getattr(layout, "plot_shape_kind", "orthogonal_polygon" if layout.exclusion_rects else "rectangle"),
         "counts": {
             "rooms": len(layout.rooms),
             "walls": len(geom.walls),
@@ -94,6 +110,12 @@ def _build_plan_summary(result: PipelineResult, elapsed_sec: float) -> dict[str,
         "rooms": rooms_out,
         "warnings": result.warnings,
     }
+    if layout.plot_polygon and len(layout.plot_polygon) >= 3:
+        summary["plot_polygon_inches"] = [
+            [round(units_to_inches(px), 2), round(units_to_inches(py), 2)]
+            for px, py in layout.plot_polygon
+        ]
+    return summary
 
 
 def _execute_studio_spec(
@@ -794,13 +816,13 @@ _STUDIO_HTML = """<!doctype html>
         <input id="sketchFile" type="file" accept="image/*" />
         <label for="sketchFrontSel">Front Side on Sketch Photo</label>
         <select id="sketchFrontSel">
-          <option value="auto" selected>Auto-detect (from FRONT label or Porch)</option>
+          <option value="auto" selected>Auto-detect (keep original orientation)</option>
           <option value="bottom">Bottom edge is Front</option>
-          <option value="top">Top edge is Front (Rotate 180°)</option>
-          <option value="left">Left edge is Front (Rotate 90° CCW)</option>
-          <option value="right">Right edge is Front (Rotate 90° CW)</option>
+          <option value="top">Top edge is Front</option>
+          <option value="left">Left edge is Front</option>
+          <option value="right">Right edge is Front</option>
         </select>
-        <label for="sketchPlotOverride">Plot Size Override (optional, e.g. 30x50)</label>
+        <label for="sketchPlotOverride">Plot Size Override (W x L, e.g. 20x40)</label>
         <input id="sketchPlotOverride" type="text" placeholder="Auto-detect from sketch" />
         <button id="extractBtn" class="gen-btn" onclick="extractSketch()">Extract Layout Draft</button>
       </div>
@@ -809,15 +831,18 @@ _STUDIO_HTML = """<!doctype html>
         <div class="sec-title">2. Review Detected Rooms</div>
         <img id="sketchOverlayImg" class="draft-preview" alt="Sketch Detection Overlay" title="Click to enlarge" onclick="openSketchLightbox()" />
         <div id="sketchOverlayHint" class="draft-preview-hint">Click image to zoom</div>
-        <label for="draftPlotInput">Detected Plot Size</label>
-        <input id="draftPlotInput" type="text" />
-        <label for="draftFrontSel">Front Orientation for CAD Gate</label>
+        <label for="draftPlotInput">Detected Plot Size (W × L)</label>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <input id="draftPlotInput" type="text" style="flex:1;" />
+          <button type="button" class="chip-btn" onclick="swapDraftPlotDims()" title="Manually swap Width and Length">Swap W↔L</button>
+        </div>
+        <label for="draftFrontSel">Front Edge on Plot (Native Orientation)</label>
         <select id="draftFrontSel">
-          <option value="auto" selected>Auto (move Porch to Front if needed)</option>
-          <option value="bottom">Keep Bottom as Front</option>
-          <option value="top">Top is Front (Rotate 180°)</option>
-          <option value="left">Left is Front (Rotate 90° CCW)</option>
-          <option value="right">Right is Front (Rotate 90° CW)</option>
+          <option value="auto" selected>Auto-detect from Sketch</option>
+          <option value="bottom">Bottom edge is Front</option>
+          <option value="top">Top edge is Front</option>
+          <option value="left">Left edge is Front</option>
+          <option value="right">Right edge is Front</option>
         </select>
         <div class="draft-rooms" id="draftRoomsList"></div>
         <button id="sketchGenBtn" class="gen-btn" onclick="generateFromSketch()">Generate CAD Plan</button>
@@ -1041,8 +1066,15 @@ _STUDIO_HTML = """<!doctype html>
       cmpCadBox.style.display = "flex";
       document.getElementById("cmpCadEmpty").style.display = "none";
       resetView();
+      const shapeMap = {
+        orthogonal_polygon: "Irregular",
+        non_orthogonal: "Slanted",
+        rectangle: "Rectangle",
+      };
+      const shapeBadge = shapeMap[data.plot_shape_kind] || "Rectangle";
+      const frontTag = data.front_edge ? ` | Front: ${data.front_edge.toUpperCase()}` : "";
       document.getElementById("statsPill").textContent =
-        `${data.plot} | ${data.area_sqft} sqft | Fill ${data.utilization_pct}% | ${data.elapsed_sec}s`;
+        `${data.plot} | ${shapeBadge}${frontTag} | ${data.area_sqft} sqft | Fill ${data.utilization_pct}% | ${data.elapsed_sec}s`;
 
       const rows = data.rooms.map(r => `
         <tr>
@@ -1221,6 +1253,8 @@ _STUDIO_HTML = """<!doctype html>
         currentDraft = data.draft;
         document.getElementById("draftReviewSec").style.display = "flex";
         document.getElementById("draftPlotInput").value = currentDraft.plot_text;
+        const detFront = currentDraft.front_edge || currentDraft.front_edge_detected || "bottom";
+        document.getElementById("draftFrontSel").value = detFront;
         const img = document.getElementById("sketchOverlayImg");
         const cmpOv = document.getElementById("cmpOverlayImg");
         if (data.overlay_png_base64) {
@@ -1239,6 +1273,16 @@ _STUDIO_HTML = """<!doctype html>
         err.classList.add("err");
       } finally {
         btn.disabled = false; btn.textContent = "Extract Layout Draft";
+      }
+    }
+
+    function swapDraftPlotDims() {
+      const inp = document.getElementById("draftPlotInput");
+      const raw = (inp.value || "").trim();
+      const m = raw.match(/^\\s*([^xX×]+?)\\s*[xX×]\\s*([^xX×]+?)\\s*$/);
+      if (m) {
+        inp.value = m[2].trim() + "x" + m[1].trim();
+        if (currentDraft) currentDraft.plot_text = inp.value;
       }
     }
 

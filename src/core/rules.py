@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 from typing import Any, Literal
 
+from shapely.geometry import Polygon
+
 from src.core.models import (
     WALKABLE_RELATIONSHIPS,
     OpeningsConfig,
@@ -753,6 +755,10 @@ class ArchitecturalRulesEngine:
                 total_min_area += eff_w * eff_l
 
         plot_area = spec.width * spec.length
+        if spec.plot_polygon and len(spec.plot_polygon) >= 3:
+            poly = Polygon(spec.plot_polygon)
+            if poly.is_valid and poly.area > 0:
+                plot_area = int(round(poly.area))
         if total_min_area > plot_area:
             report.add_error(
                 "AREA_EXCEEDS_PLOT",
@@ -792,9 +798,29 @@ class ArchitecturalRulesEngine:
                     [req.id],
                 )
 
+        cutout_rects = [
+            (ex1, ey1, ex2, ey2)
+            for ex1, ey1, ex2, ey2 in (layout.exclusion_rects or [])
+            if ex2 > ex1 and ey2 > ey1
+        ]
+        plot_poly_shape: Polygon | None = None
+        if layout.plot_polygon and len(layout.plot_polygon) >= 3:
+            cand_poly = Polygon(layout.plot_polygon)
+            if cand_poly.is_valid and cand_poly.area > 0:
+                plot_poly_shape = cand_poly
+        from shapely.geometry import box as _sbox
+
         # 2. Plot boundaries & minimum/requested dimensions
         for room in layout.rooms:
-            if room.x < 0 or room.y < 0 or room.x2 > layout.plot_width or room.y2 > layout.plot_length:
+            if room.polygon and len(room.polygon) >= 3:
+                rpoly = Polygon(room.polygon)
+                if plot_poly_shape is not None and not plot_poly_shape.buffer(0.5).covers(rpoly):
+                    report.add_error(
+                        "OUT_OF_PLOT_BOUNDS",
+                        f"Room '{room.id}' steps outside the irregular plot polygon.",
+                        [room.id],
+                    )
+            elif room.x < 0 or room.y < 0 or room.x2 > layout.plot_width or room.y2 > layout.plot_length:
                 report.add_error(
                     "OUT_OF_PLOT_BOUNDS",
                     f"Room '{room.id}' extends outside the {format_imperial(layout.plot_width, compact=True)} × "
@@ -802,6 +828,25 @@ class ArchitecturalRulesEngine:
                     "(for example: reduce its width/length or enable flex).",
                     [room.id],
                 )
+            elif plot_poly_shape is not None or cutout_rects:
+                for rc in room.all_rects:
+                    if plot_poly_shape is not None:
+                        rbox = _sbox(rc.x, rc.y, rc.x2, rc.y2)
+                        if not plot_poly_shape.buffer(1e-3).covers(rbox):
+                            report.add_error(
+                                "OUT_OF_PLOT_BOUNDS",
+                                f"Room '{room.id}' steps outside the irregular plot polygon.",
+                                [room.id],
+                            )
+                            break
+                    for ex1, ey1, ex2, ey2 in cutout_rects:
+                        if rc.x < ex2 and rc.x2 > ex1 and rc.y < ey2 and rc.y2 > ey1:
+                            report.add_error(
+                                "CUTOUT_OVERLAP",
+                                f"Room '{room.id}' overlaps an exterior cutout notch.",
+                                [room.id],
+                            )
+                            break
             req = req_map.get(room.id)
             if req:
                 min_w, min_l, _ = self.effective_room_bounds(req)
@@ -810,7 +855,8 @@ class ArchitecturalRulesEngine:
                 if not (fits_direct or fits_rotated):
                     if isinstance(spec, SketchPlotSpec) and spec.sketch_faithful:
                         floor_u = self.catalog.sketch_config.sketch_min_room_floor_units
-                        if room.width >= floor_u and room.length >= floor_u:
+                        is_poly_clipped = room.polygon is not None and len(room.polygon) >= 3
+                        if (room.width >= floor_u and room.length >= floor_u) or is_poly_clipped:
                             report.add_warning(
                                 "SKETCH_COMPACT_ROOM",
                                 f"Room '{room.id}' solved to {format_imperial(room.width)} × "
@@ -864,10 +910,10 @@ class ArchitecturalRulesEngine:
                             )
 
                 mandatory_zones, preferred_zones = self.effective_zones(req)
-                cy = (room.y + room.y2) // 2
+                axis_pos, axis_len = _zone_axis_pos_and_len(room, layout)
                 for z in mandatory_zones:
-                    z_min, z_max = evaluate_zone_bounds(z, layout.plot_length, self.zone_config)
-                    if not (z_min <= cy <= z_max):
+                    z_min, z_max = evaluate_zone_bounds(z, axis_len, self.zone_config)
+                    if not (z_min <= axis_pos <= z_max):
                         report.add_error(
                             "MANDATORY_ZONE_VIOLATION",
                             f"Room '{room.id}' could not stay in the required {z.value} part of the plot "
@@ -876,9 +922,9 @@ class ArchitecturalRulesEngine:
                         )
                 if preferred_zones:
                     in_any_pref = any(
-                        evaluate_zone_bounds(z, layout.plot_length, self.zone_config)[0]
-                        <= cy
-                        <= evaluate_zone_bounds(z, layout.plot_length, self.zone_config)[1]
+                        evaluate_zone_bounds(z, axis_len, self.zone_config)[0]
+                        <= axis_pos
+                        <= evaluate_zone_bounds(z, axis_len, self.zone_config)[1]
                         for z in preferred_zones
                     )
                     if not in_any_pref:
@@ -896,7 +942,13 @@ class ArchitecturalRulesEngine:
             a = rooms_list[i]
             for j in range(i + 1, len(rooms_list)):
                 b = rooms_list[j]
-                if a.x < b.x2 and a.x2 > b.x and a.y < b.y2 and a.y2 > b.y:
+                if (a.polygon and len(a.polygon) >= 3) or (b.polygon and len(b.polygon) >= 3):
+                    pa = Polygon(a.polygon) if (a.polygon and len(a.polygon) >= 3) else _sbox(a.x, a.y, a.x2, a.y2)
+                    pb = Polygon(b.polygon) if (b.polygon and len(b.polygon) >= 3) else _sbox(b.x, b.y, b.x2, b.y2)
+                    overlaps = pa.intersection(pb).area > 1e-2
+                else:
+                    overlaps = a.x < b.x2 and a.x2 > b.x and a.y < b.y2 and a.y2 > b.y
+                if overlaps:
                     report.add_error(
                         "ROOM_OVERLAP",
                         f"Rooms '{a.id}' and '{b.id}' overlap each other instead of sitting side-by-side with a wall.",
@@ -960,6 +1012,9 @@ class ArchitecturalRulesEngine:
                 layout.plot_length,
                 layout.external_wall_thickness,
                 layout.open_sides,
+                front_edge=layout.front_edge,
+                exclusion_rects=layout.exclusion_rects,
+                plot_polygon=layout.plot_polygon,
             )
             touches_open_space = any(
                 _shared_wall_span(room, vp, layout.internal_wall_thickness) >= min_vent_span
@@ -1022,24 +1077,110 @@ def _shared_wall_span(a: SolvedRoom, b: SolvedRoom, wall_t: int) -> int:
     return total
 
 
+def plot_side_to_canvas_edge(
+    side: PlotSide,
+    front_edge: Literal["top", "bottom", "left", "right"] = "bottom",
+) -> Literal["top", "bottom", "left", "right"]:
+    """Map an architectural PlotSide (relative to FRONT) to its canvas edge."""
+    mapping: dict[str, dict[PlotSide, Literal["top", "bottom", "left", "right"]]] = {
+        "bottom": {PlotSide.FRONT: "bottom", PlotSide.REAR: "top", PlotSide.LEFT: "left", PlotSide.RIGHT: "right"},
+        "top": {PlotSide.FRONT: "top", PlotSide.REAR: "bottom", PlotSide.LEFT: "right", PlotSide.RIGHT: "left"},
+        "left": {PlotSide.FRONT: "left", PlotSide.REAR: "right", PlotSide.LEFT: "bottom", PlotSide.RIGHT: "top"},
+        "right": {PlotSide.FRONT: "right", PlotSide.REAR: "left", PlotSide.LEFT: "top", PlotSide.RIGHT: "bottom"},
+    }
+    return mapping.get(front_edge, mapping["bottom"])[side]
+
+
+def _zone_axis_pos_and_len(
+    room: SolvedRoom,
+    layout: SolvedLayout,
+) -> tuple[int, int]:
+    """Return room center position along the REAR->FRONT axis and total axis length."""
+    cx = (room.x + room.x2) // 2
+    cy = (room.y + room.y2) // 2
+    if layout.front_edge == "bottom":
+        return cy, layout.plot_length
+    if layout.front_edge == "top":
+        return layout.plot_length - cy, layout.plot_length
+    if layout.front_edge == "left":
+        return layout.plot_width - cx, layout.plot_width
+    return cx, layout.plot_width
+
+
 def _touches_open_exterior(
     room: SolvedRoom,
     plot_w: int,
     plot_l: int,
     ext_t: int,
     open_sides: list[PlotSide],
+    front_edge: Literal["top", "bottom", "left", "right"] = "bottom",
+    exclusion_rects: list[tuple[int, int, int, int]] | None = None,
+    plot_polygon: list[tuple[int, int]] | None = None,
 ) -> bool:
-    """True only if any component rect of room sits on a side listed in open_sides."""
+    """True if any component rect or clipped polygon edge faces an open exterior edge or open cutout."""
     tol = {0, ext_t}
-    open_set = set(open_sides)
+    open_canvas_edges = {plot_side_to_canvas_edge(s, front_edge) for s in open_sides}
+    open_cutouts: list[tuple[int, int, int, int]] = []
+    for ex1, ey1, ex2, ey2 in (exclusion_rects or []):
+        if ex2 <= ex1 or ey2 <= ey1:
+            continue
+        touches_open = (
+            ("left" in open_canvas_edges and ex1 in tol)
+            or ("right" in open_canvas_edges and (plot_w - ex2) in tol)
+            or ("top" in open_canvas_edges and ey1 in tol)
+            or ("bottom" in open_canvas_edges and (plot_l - ey2) in tol)
+        )
+        if touches_open or not open_canvas_edges:
+            open_cutouts.append((ex1, ey1, ex2, ey2))
+
+    if room.polygon and len(room.polygon) >= 3 and plot_polygon and len(plot_polygon) >= 3:
+        import math
+        from shapely.geometry import LineString
+        from shapely.geometry.polygon import orient
+
+        pp = orient(Polygon(plot_polygon), 1.0)
+        p_coords = list(pp.exterior.coords)
+        rp = orient(Polygon(room.polygon), 1.0)
+        r_coords = list(rp.exterior.coords)
+        dir_vecs = {"left": (-1.0, 0.0), "right": (1.0, 0.0), "top": (0.0, -1.0), "bottom": (0.0, 1.0)}
+
+        for idx in range(len(r_coords) - 1):
+            a, b = r_coords[idx], r_coords[idx + 1]
+            mx, my = (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            seg_len = math.hypot(dx, dy)
+            if seg_len < 12.0:
+                continue
+            # Outward normal for CCW ring in Y-down screen space? Test with centroid point instead:
+            n1x, n1y = dy / seg_len, -dx / seg_len
+            cx, cy = rp.centroid.x, rp.centroid.y
+            if n1x * (mx - cx) + n1y * (my - cy) < 0:
+                n1x, n1y = -n1x, -n1y
+            matches_open_dir = any(
+                (n1x * dir_vecs[e][0] + n1y * dir_vecs[e][1]) >= 0.35 for e in open_canvas_edges
+            )
+            if not matches_open_dir:
+                continue
+            # Check proximity to outer plot boundary
+            mid_line = LineString([a, b])
+            if pp.exterior.distance(mid_line) <= ext_t + 4.0:
+                return True
+
     for rc in room.all_rects:
         if (
-            (PlotSide.LEFT in open_set and rc.x in tol)
-            or (PlotSide.RIGHT in open_set and (plot_w - rc.x2) in tol)
-            or (PlotSide.REAR in open_set and rc.y in tol)
-            or (PlotSide.FRONT in open_set and (plot_l - rc.y2) in tol)
+            ("left" in open_canvas_edges and rc.x in tol)
+            or ("right" in open_canvas_edges and (plot_w - rc.x2) in tol)
+            or ("top" in open_canvas_edges and rc.y in tol)
+            or ("bottom" in open_canvas_edges and (plot_l - rc.y2) in tol)
         ):
             return True
+        for ex1, ey1, ex2, ey2 in open_cutouts:
+            ov_y = min(rc.y2, ey2) - max(rc.y, ey1)
+            ov_x = min(rc.x2, ex2) - max(rc.x, ex1)
+            if ov_y > 0 and (abs(rc.x - ex2) in tol or abs(ex1 - rc.x2) in tol):
+                return True
+            if ov_x > 0 and (abs(rc.y - ey2) in tol or abs(ey1 - rc.y2) in tol):
+                return True
     return False
 
 
@@ -1352,7 +1493,7 @@ def _infer_porch_rotation_edge(
     draft: SketchDraft,
     catalog: RoomCatalog | None = None,
 ) -> Literal["top", "bottom", "left", "right"] | None:
-    """Determine if draft needs rotation so the architectural FRONT edge lands at bottom."""
+    """Determine the effective architectural FRONT edge of the sketch without rotating it."""
     active_catalog = catalog or RoomCatalog.from_file()
     boxes = [
         (
@@ -1365,8 +1506,18 @@ def _infer_porch_rotation_edge(
         )
         for r in draft.rooms
     ]
-    best = infer_front_edge_from_perimeter(boxes, active_catalog)
+    detected = draft.front_edge if draft.front_edge != "bottom" else draft.front_edge_detected
+    gate_edges = {detected} if detected in ("top", "bottom", "left", "right") and detected != "bottom" else None
+    best = infer_front_edge_from_perimeter(boxes, active_catalog, gate_edges=gate_edges)
+    if best == "bottom" and detected in ("top", "left", "right"):
+        return detected
     return best if best != "bottom" else None
+
+
+def _snap_norm_coord(val: float, max_units: int, snap: int) -> int:
+    """Snap a normalized [0..1] coordinate onto the integer structural half-inch grid."""
+    snapped = int(round((val * max_units) / max(1, snap)) * max(1, snap))
+    return max(0, min(max_units, snapped))
 
 
 def build_spec_from_sketch_draft(
@@ -1380,17 +1531,50 @@ def build_spec_from_sketch_draft(
     sketch_faithful: bool = True,
     catalog: RoomCatalog | None = None,
 ) -> SketchPlotSpec:
-    """Convert an extracted/reviewed SketchDraft into a SketchPlotSpec for CP-SAT rectification."""
+    """Convert an extracted/reviewed SketchDraft into a SketchPlotSpec in native orientation."""
     active_catalog = catalog or RoomCatalog.from_file()
-    if front_edge_override in ("top", "left", "right"):
-        draft = reorient_sketch_draft(draft, front_edge_override)  # type: ignore[arg-type]
+    effective_front_edge: Literal["top", "bottom", "left", "right"] = (
+        draft.front_edge if draft.front_edge != "bottom" else draft.front_edge_detected
+    )
+    if front_edge_override in ("top", "bottom", "left", "right"):
+        effective_front_edge = front_edge_override  # type: ignore[assignment]
     elif front_edge_override in ("auto", None):
-        rot_edge = _infer_porch_rotation_edge(draft, catalog=active_catalog)
-        if rot_edge is not None:
-            draft = reorient_sketch_draft(draft, rot_edge)
+        inferred = _infer_porch_rotation_edge(draft, catalog=active_catalog)
+        if inferred is not None:
+            effective_front_edge = inferred
 
     plot_text = (plot_override or draft.plot_text or "30x50").strip()
     plot_w, plot_l = parse_plot_dimensions(plot_text)
+    snap = max(1, active_catalog.sketch_config.snap_units)
+
+    plot_polygon_units: list[tuple[int, int]] | None = None
+    if draft.plot_polygon_norm and len(draft.plot_polygon_norm) >= 3:
+        pts = [
+            (_snap_norm_coord(px, plot_w, snap), _snap_norm_coord(py, plot_l, snap))
+            for px, py in draft.plot_polygon_norm
+        ]
+        dedup_pts: list[tuple[int, int]] = []
+        for pt in pts:
+            if not dedup_pts or dedup_pts[-1] != pt:
+                dedup_pts.append(pt)
+        if len(dedup_pts) >= 3:
+            plot_polygon_units = dedup_pts
+
+    exclusion_rects_units: list[tuple[int, int, int, int]] = []
+    for er in draft.exclusion_rects_norm:
+        ex1 = _snap_norm_coord(er.x1, plot_w, snap)
+        ey1 = _snap_norm_coord(er.y1, plot_l, snap)
+        ex2 = _snap_norm_coord(er.x2, plot_w, snap)
+        ey2 = _snap_norm_coord(er.y2, plot_l, snap)
+        if ex2 > ex1 and ey2 > ey1:
+            exclusion_rects_units.append((ex1, ey1, ex2, ey2))
+
+    if draft.plot_shape_kind == "non_orthogonal" and not exclusion_rects_units:
+        shape_kind: Literal["rectangle", "orthogonal_polygon", "non_orthogonal"] = "non_orthogonal"
+    else:
+        shape_kind = "orthogonal_polygon" if exclusion_rects_units else "rectangle"
+        if shape_kind == "rectangle":
+            plot_polygon_units = None
 
     if open_sides_override is not None:
         sides = [s if isinstance(s, PlotSide) else PlotSide(s.lower()) for s in open_sides_override]
@@ -1427,6 +1611,8 @@ def build_spec_from_sketch_draft(
             )
         )
 
+    gate_pos = draft.gate_hint_pos if draft.gate_hint_pos is not None else draft.gate_hint_x
+
     return SketchPlotSpec(
         id=spec_id,
         width=plot_w,
@@ -1435,11 +1621,15 @@ def build_spec_from_sketch_draft(
         floor=floor,
         external_wall_thickness=active_catalog.external_wall_thickness,
         internal_wall_thickness=active_catalog.internal_wall_thickness,
+        front_edge=effective_front_edge,
+        plot_shape_kind=shape_kind,
+        plot_polygon=plot_polygon_units,
+        exclusion_rects=exclusion_rects_units,
         rooms=rooms,
         title=title or None,
         room_hints=room_hints,
         spatial_orders=list(draft.spatial_orders),
         touching_pairs=list(draft.touching_pairs),
-        gate_hint_x=draft.gate_hint_x,
+        gate_hint_x=gate_pos,
         sketch_faithful=sketch_faithful,
     )

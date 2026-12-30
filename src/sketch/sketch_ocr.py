@@ -39,9 +39,19 @@ class OCRToken:
 
 
 _PLOT_DIM_RE = re.compile(
-    r"^\s*([0-9OoIlSs]{1,3}(?:\s*['′])?(?:\s*-\s*[0-9OoIl]{1,2}\s*[\"″]?)?)\s*[xX×*]\s*([0-9OoIlSs]{1,3}(?:\s*['′])?(?:\s*-\s*[0-9OoIl]{1,2}\s*[\"″]?)?)\s*$"
+    r"^\s*([0-9OoIlSsYyZzQqGgBb]{1,3}(?:\s*['′])?(?:\s*-\s*[0-9OoIl]{1,2}\s*[\"″]?)?)\s*[xX×*]\s*([0-9OoIlSsYyZzQqGgBb]{1,3}(?:\s*['′])?(?:\s*-\s*[0-9OoIl]{1,2}\s*[\"″]?)?)\s*$"
 )
-_DIGIT_TRANSLATE = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "S": "5", "s": "5", "′": "'", "″": '"'})
+_DIGIT_TRANSLATE = str.maketrans({
+    "O": "0", "o": "0", "D": "0", "Q": "0",
+    "I": "1", "l": "1", "|": "1",
+    "Z": "2", "z": "2",
+    "Y": "4", "y": "4",
+    "S": "5", "s": "5",
+    "G": "6",
+    "B": "8",
+    "q": "9", "g": "9",
+    "′": "'", "″": '"',
+})
 
 
 def parse_plot_dim_token(text: str) -> str | None:
@@ -274,7 +284,7 @@ class SketchOCR:
         image_bgr: np.ndarray,
         poly: list[tuple[float, float]],
     ) -> list[tuple[int, np.ndarray]]:
-        """Extract upright rotated crops (0/180 for horizontal, 90/270 for vertical) with CLAHE boost."""
+        """Extract upright rotated crops (0/180, 90/270, plus minAreaRect deskewed for tilted text)."""
         h_img, w_img = image_bgr.shape[:2]
         xs = [p[0] for p in poly]
         ys = [p[1] for p in poly]
@@ -287,17 +297,49 @@ class SketchOCR:
         if crop.size == 0:
             return []
 
+        results: list[tuple[int, np.ndarray]] = []
         bw = max(1.0, max(xs) - min(xs))
         bh = max(1.0, max(ys) - min(ys))
+
+        # Deskew tilted text boxes via minAreaRect when skewed > 5 degrees off axes
+        if len(poly) >= 4:
+            pts = np.array(poly, dtype=np.float32)
+            (rcx, rcy), (rw, rh), r_angle = cv2.minAreaRect(pts)
+            if rw < rh:
+                rw, rh = rh, rw
+                r_angle += 90.0
+            mod_ang = abs(((r_angle + 45.0) % 90.0) - 45.0)
+            if rw > 12 and rh > 6 and mod_ang > 5.0:
+                diag = int(np.ceil(np.hypot(rw, rh))) + 24
+                px1 = max(0, int(round(rcx - diag / 2.0)))
+                py1 = max(0, int(round(rcy - diag / 2.0)))
+                px2 = min(w_img, int(round(rcx + diag / 2.0)))
+                py2 = min(h_img, int(round(rcy + diag / 2.0)))
+                patch = image_bgr[py1:py2, px1:px2]
+                if patch.size > 0:
+                    ph, pw = patch.shape[:2]
+                    mat = cv2.getRotationMatrix2D((rcx - px1, rcy - py1), r_angle, 1.0)
+                    rot = cv2.warpAffine(patch, mat, (pw, ph), borderValue=(255, 255, 255))
+                    mx1 = max(0, int(round((rcx - px1) - rw / 2.0 - 8)))
+                    my1 = max(0, int(round((rcy - py1) - rh / 2.0 - 8)))
+                    mx2 = min(pw, int(round((rcx - px1) + rw / 2.0 + 8)))
+                    my2 = min(ph, int(round((rcy - py1) + rh / 2.0 + 8)))
+                    tilted_crop = rot[my1:my2, mx1:mx2]
+                    if tilted_crop.size > 0:
+                        results.append((int(round(r_angle)), SketchOCR._enhance_crop(tilted_crop)))
+                        results.append((int(round(r_angle + 180)), SketchOCR._enhance_crop(cv2.rotate(tilted_crop, cv2.ROTATE_180))))
+
         if bh > bw * 1.35:
-            return [
+            results.extend([
                 (90, SketchOCR._enhance_crop(cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE))),
                 (270, SketchOCR._enhance_crop(cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE))),
-            ]
-        return [
-            (0, SketchOCR._enhance_crop(crop)),
-            (180, SketchOCR._enhance_crop(cv2.rotate(crop, cv2.ROTATE_180))),
-        ]
+            ])
+        else:
+            results.extend([
+                (0, SketchOCR._enhance_crop(crop)),
+                (180, SketchOCR._enhance_crop(cv2.rotate(crop, cv2.ROTATE_180))),
+            ])
+        return results
 
     def recognize_room_crop(
         self,
@@ -359,7 +401,7 @@ class SketchOCR:
         return best[1], best[2], best[3], best[4], best[5], best[6]
 
     def recognize_image(self, image_bgr: np.ndarray) -> list[OCRToken]:
-        """Run PaddleOCR detection/recognition on bounded resolution + full-res retry crops."""
+        """Run PaddleOCR detection/recognition on bounded resolution + rotated-crop retries."""
         h_img, w_img = image_bgr.shape[:2]
         ocr_cap = max(320, int(self.sk_cfg.ocr_max_dim_px))
         longest = max(h_img, w_img)

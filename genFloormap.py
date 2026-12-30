@@ -11,6 +11,8 @@ import sys
 from typing import Any
 import uuid
 
+from shapely.geometry import Polygon
+
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
@@ -240,13 +242,22 @@ def main(argv: list[str] | None = None) -> int:
     json_path = (out_dir / f"{stem}.json").resolve()
     files_map["json"] = str(json_path)
 
+    layout = result.layout
+    if layout.plot_polygon and len(layout.plot_polygon) >= 3:
+        poly = Polygon(layout.plot_polygon)
+        area_sqft = round(poly.area / (24.0 * 24.0), 2) if (poly.is_valid and poly.area > 0) else round(units_to_sqft(spec.width, spec.length), 2)
+    else:
+        area_sqft = round(units_to_sqft(spec.width, spec.length), 2)
+
     payload = {
         "ok": True,
         "id": stem,
         "plot": f"{format_imperial(spec.width, compact=True)} × {format_imperial(spec.length, compact=True)}",
         "plot_width_inches": round(units_to_inches(spec.width), 2),
         "plot_length_inches": round(units_to_inches(spec.length), 2),
-        "area_sqft": round(units_to_sqft(spec.width, spec.length), 2),
+        "area_sqft": area_sqft,
+        "front_edge": layout.front_edge,
+        "plot_shape_kind": getattr(layout, "plot_shape_kind", "orthogonal_polygon" if layout.exclusion_rects else "rectangle"),
         "open_sides": [s.value for s in result.layout.open_sides],
         "output_dir": str(out_dir),
         "files": files_map,
@@ -259,6 +270,11 @@ def main(argv: list[str] | None = None) -> int:
         },
         "warnings": (list(draft_info.warnings) if draft_info else []) + result.warnings,
     }
+    if layout.plot_polygon and len(layout.plot_polygon) >= 3:
+        payload["plot_polygon_inches"] = [
+            [round(units_to_inches(px), 2), round(units_to_inches(py), 2)]
+            for px, py in layout.plot_polygon
+        ]
     if draft_info is not None:
         payload["from_sketch"] = True
         payload["ocr_diagnostics"] = draft_info.diagnostics

@@ -390,7 +390,10 @@
     "min_room_area_ratio": 0.012,
     "sketch_min_room_floor_units": 48,
     "l_shape_area_ratio_threshold": 0.78,
-    "min_wall_contact_ratio": 0.12
+    "min_wall_contact_ratio": 0.12,
+    "orthogonal_angle_snap_deg": 18.0,
+    "min_cutout_area_ratio": 0.04,
+    "bleed_suppress_enabled": true
   },
   "relationships": {
     "entrance_types": ["porch"],

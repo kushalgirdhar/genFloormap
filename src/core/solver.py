@@ -8,7 +8,8 @@ from typing import Any
 
 import networkx as nx
 from ortools.sat.python import cp_model
-from shapely.geometry import box
+from shapely.geometry import Polygon, box
+from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 from src.core.models import (
@@ -32,7 +33,12 @@ from src.core.models import (
     format_imperial,
     units_to_sqft,
 )
-from src.core.rules import ArchitecturalRulesEngine, _shared_wall_span, evaluate_zone_bounds
+from src.core.rules import (
+    ArchitecturalRulesEngine,
+    _shared_wall_span,
+    evaluate_zone_bounds,
+    plot_side_to_canvas_edge,
+)
 
 
 # ==============================================================================
@@ -344,6 +350,47 @@ def _bridge_violates_gap(
     )
 
 
+def _padded_cutouts_from_spec(
+    exclusion_rects: list[tuple[int, int, int, int]],
+    plot_w: int,
+    plot_l: int,
+    ext_t: int,
+) -> list[RoomRect]:
+    """Return exterior cutout obstacles padded inward by ext_t so exterior walls stay inside plot."""
+    out: list[RoomRect] = []
+    for ex1, ey1, ex2, ey2 in exclusion_rects:
+        if ex2 <= ex1 or ey2 <= ey1:
+            continue
+        ox1 = 0 if ex1 <= 0 else max(0, ex1 - ext_t)
+        oy1 = 0 if ey1 <= 0 else max(0, ey1 - ext_t)
+        ox2 = plot_w if ex2 >= plot_w else min(plot_w, ex2 + ext_t)
+        oy2 = plot_l if ey2 >= plot_l else min(plot_l, ey2 + ext_t)
+        if ox2 > ox1 and oy2 > oy1:
+            out.append(RoomRect(x=ox1, y=oy1, width=ox2 - ox1, length=oy2 - oy1))
+    return out
+
+
+def _padded_cutout_rects(layout: SolvedLayout) -> list[RoomRect]:
+    """Extract padded cutout obstacle boxes from a SolvedLayout."""
+    if not layout.exclusion_rects:
+        return []
+    return _padded_cutouts_from_spec(
+        layout.exclusion_rects,
+        layout.plot_width,
+        layout.plot_length,
+        layout.external_wall_thickness,
+    )
+
+
+def _overlaps_any_cutout(rects: list[RoomRect], cutouts: list[RoomRect]) -> bool:
+    """True if any candidate RoomRect intersects any padded cutout obstacle."""
+    for rc in rects:
+        for co in cutouts:
+            if rc.x < co.x2 and rc.x2 > co.x and rc.y < co.y2 and rc.y2 > co.y:
+                return True
+    return False
+
+
 def _widen_rooms_flat(
     layout: SolvedLayout,
     req_by_id: dict[str, RoomRequirement],
@@ -401,21 +448,29 @@ def _widen_rooms_flat(
                 if other.id != room.id
                 for orc in other.all_rects
             ]
-            max_y_plot = plot_l if (room.type in front_open_types and room.y2 == plot_l) else (plot_l - ext_t)
+            cutouts = _padded_cutout_rects(layout)
+            is_fo = room.type in front_open_types
+            min_x_plot = 0 if (layout.front_edge == "left" and is_fo and room.x == 0) else ext_t
+            max_x_plot = plot_w if (layout.front_edge == "right" and is_fo and room.x2 == plot_w) else (plot_w - ext_t)
+            min_y_plot = 0 if (layout.front_edge == "top" and is_fo and room.y == 0) else ext_t
+            max_y_plot = plot_l if (layout.front_edge == "bottom" and is_fo and room.y2 == plot_l) else (plot_l - ext_t)
 
             # Check each of the 4 directions for maximum obstacle-free flat slide
             for side in ("right", "left", "bottom", "top"):
                 rc = room.all_rects[0]
                 outer_relax_for_cand = 0
                 if side == "right":
-                    limit = plot_w - ext_t
+                    limit = max_x_plot
                     for orc in all_other_rects:
                         if orc.y < rc.y2 + int_t and orc.y2 > rc.y - int_t and orc.x >= rc.x2:
                             limit = min(limit, orc.x - int_t)
+                    for co in cutouts:
+                        if co.y < rc.y2 and co.y2 > rc.y and co.x >= rc.x2:
+                            limit = min(limit, co.x)
                     delta = limit - rc.x2
                     if delta <= 0:
                         continue
-                    touches_outer_x = limit == plot_w - ext_t
+                    touches_outer_x = limit == max_x_plot
                     step_cap = (
                         max(max_expand_step, scfg.outer_edge_sliver_relax_units)
                         if (max_expand_step is not None and touches_outer_x)
@@ -427,14 +482,17 @@ def _widen_rooms_flat(
                         outer_relax_for_cand = scfg.outer_edge_sliver_relax_units
                     cand = RoomRect(x=rc.x, y=rc.y, width=rc.width + delta, length=rc.length)
                 elif side == "left":
-                    limit = ext_t
+                    limit = min_x_plot
                     for orc in all_other_rects:
                         if orc.y < rc.y2 + int_t and orc.y2 > rc.y - int_t and orc.x2 <= rc.x:
                             limit = max(limit, orc.x2 + int_t)
+                    for co in cutouts:
+                        if co.y < rc.y2 and co.y2 > rc.y and co.x2 <= rc.x:
+                            limit = max(limit, co.x2)
                     delta = rc.x - limit
                     if delta <= 0:
                         continue
-                    touches_outer_x = limit == ext_t
+                    touches_outer_x = limit == min_x_plot
                     step_cap = (
                         max(max_expand_step, scfg.outer_edge_sliver_relax_units)
                         if (max_expand_step is not None and touches_outer_x)
@@ -450,6 +508,9 @@ def _widen_rooms_flat(
                     for orc in all_other_rects:
                         if orc.x < rc.x2 + int_t and orc.x2 > rc.x - int_t and orc.y >= rc.y2:
                             limit = min(limit, orc.y - int_t)
+                    for co in cutouts:
+                        if co.x < rc.x2 and co.x2 > rc.x and co.y >= rc.y2:
+                            limit = min(limit, co.y)
                     delta = limit - rc.y2
                     if delta <= 0:
                         continue
@@ -457,10 +518,13 @@ def _widen_rooms_flat(
                         continue
                     cand = RoomRect(x=rc.x, y=rc.y, width=rc.width, length=rc.length + delta)
                 else:  # top
-                    limit = ext_t
+                    limit = min_y_plot
                     for orc in all_other_rects:
                         if orc.x < rc.x2 + int_t and orc.x2 > rc.x - int_t and orc.y2 <= rc.y:
                             limit = max(limit, orc.y2 + int_t)
+                    for co in cutouts:
+                        if co.x < rc.x2 and co.x2 > rc.x and co.y2 <= rc.y:
+                            limit = max(limit, co.y2)
                     delta = rc.y - limit
                     if delta <= 0:
                         continue
@@ -604,6 +668,8 @@ def _absorb_voids_into_wings(
         return
 
     interior_poly = box(ext_t, ext_t, plot_w - ext_t, plot_l - ext_t)
+    for co in _padded_cutout_rects(layout):
+        interior_poly = interior_poly.difference(box(co.x, co.y, co.x2, co.y2))
 
     def _is_outer_pocket(vr: RoomRect) -> bool:
         return vr.x == ext_t or vr.x2 == plot_w - ext_t or vr.y == ext_t or vr.y2 == plot_l - ext_t
@@ -639,11 +705,20 @@ def _absorb_voids_into_wings(
         void_rects.sort(key=lambda v: (0 if _is_outer_pocket(v) else 1, -(v.width * v.length)))
         attached_any = False
 
+        has_cutouts = bool(layout.exclusion_rects)
+        cutout_enclosed_types = {
+            RoomType.BEDROOM,
+            RoomType.LIVING_ROOM,
+            RoomType.DINING_ROOM,
+            RoomType.KITCHEN,
+        }
         for vr in void_rects:
             req_bridge_min = min_wing_ext if _is_outer_pocket(vr) else min_ext
             best_candidate: tuple[tuple[int, int, int], SolvedRoom, list[RoomRect]] | None = None
             for room in layout.rooms:
-                if room.type not in flex_types:
+                is_flex = room.type in flex_types
+                is_cutout_habitable = has_cutouts and room.type in cutout_enclosed_types
+                if not is_flex and not is_cutout_habitable:
                     continue
                 for hrc in room.all_rects:
                     new_rects = _try_bridge_rect(
@@ -659,7 +734,6 @@ def _absorb_voids_into_wings(
                         continue
                     if _bridge_violates_gap(room, new_rects, layout, rules_engine):
                         continue
-                    # Score: prefer full-edge flush match, larger bridge span, hub/porch priority
                     span = max(
                         min(hrc.y2, vr.y2) - max(hrc.y, vr.y)
                         if (hrc.x2 + int_t == vr.x or vr.x2 + int_t == hrc.x)
@@ -668,9 +742,17 @@ def _absorb_voids_into_wings(
                         if (hrc.y2 + int_t == vr.y or vr.y2 + int_t == hrc.y)
                         else 0,
                     )
+                    # On cutout pockets, prefer attaching to the room spanning the long edge (>= 3 ft)
+                    # rather than growing a narrow dead-end hub tunnel from a short end.
+                    if is_cutout_habitable and not is_flex and span < 72:
+                        continue
                     full_flush = 1 if (span == vr.length or span == vr.width) else 0
                     hub_pref = 2 if room.type in wing_priority_types else 1
-                    score = (full_flush, hub_pref, span)
+                    score = (
+                        (full_flush, span, hub_pref)
+                        if has_cutouts
+                        else (full_flush, hub_pref, span)
+                    )
                     if best_candidate is None or score > best_candidate[0]:
                         best_candidate = (score, room, new_rects)
 
@@ -721,6 +803,9 @@ def _try_bridge_rect(
         for orc in other.all_rects:
             if b_box.overlaps(box(orc.x - pad, orc.y - pad, orc.x2 + pad, orc.y2 + pad)):
                 return None
+    cutouts = _padded_cutout_rects(layout)
+    if _overlaps_any_cutout([bridge, void_rc], cutouts):
+        return None
 
     return [bridge, void_rc]
 
@@ -732,6 +817,8 @@ def _enclosed_hole_rects(layout: SolvedLayout) -> list[RoomRect]:
     plot_w = layout.plot_width
     plot_l = layout.plot_length
     interior_poly = box(ext_t, ext_t, plot_w - ext_t, plot_l - ext_t)
+    for co in _padded_cutout_rects(layout):
+        interior_poly = interior_poly.difference(box(co.x, co.y, co.x2, co.y2))
     padded = [
         box(rc.x - int_t, rc.y - int_t, rc.x2 + int_t, rc.y2 + int_t)
         for r in layout.rooms
@@ -743,7 +830,8 @@ def _enclosed_hole_rects(layout: SolvedLayout) -> list[RoomRect]:
     if leftover.is_empty or leftover.area < 1.0:
         return []
 
-    open_set = set(layout.open_sides)
+    open_canvas = {plot_side_to_canvas_edge(s, layout.front_edge) for s in layout.open_sides}
+    cutouts = _padded_cutout_rects(layout)
     comps = list(leftover.geoms) if hasattr(leftover, "geoms") else [leftover]
     trapped = []
     for g in comps:
@@ -751,10 +839,14 @@ def _enclosed_hole_rects(layout: SolvedLayout) -> list[RoomRect]:
             continue
         gx1, gy1, gx2, gy2 = g.bounds
         touches_open = (
-            (PlotSide.FRONT in open_set and gy2 >= plot_l - ext_t - 1e-6)
-            or (PlotSide.REAR in open_set and gy1 <= ext_t + 1e-6)
-            or (PlotSide.LEFT in open_set and gx1 <= ext_t + 1e-6)
-            or (PlotSide.RIGHT in open_set and gx2 >= plot_w - ext_t - 1e-6)
+            ("bottom" in open_canvas and gy2 >= plot_l - ext_t - 1e-6)
+            or ("top" in open_canvas and gy1 <= ext_t + 1e-6)
+            or ("left" in open_canvas and gx1 <= ext_t + 1e-6)
+            or ("right" in open_canvas and gx2 >= plot_w - ext_t - 1e-6)
+            or any(
+                (gx1 <= co.x2 + 1e-6 and gx2 >= co.x - 1e-6 and gy1 <= co.y2 + 1e-6 and gy2 >= co.y - 1e-6)
+                for co in cutouts
+            )
         )
         if not touches_open:
             trapped.append(g)
@@ -792,6 +884,8 @@ def _flat_merge_candidate(
         for orc in other.all_rects:
             if c_box.overlaps(box(orc.x - pad, orc.y - pad, orc.x2 + pad, orc.y2 + pad)):
                 return None
+    if _overlaps_any_cutout([cand], _padded_cutout_rects(layout)):
+        return None
     return cand
 
 
@@ -1834,6 +1928,65 @@ class LayoutSolver:
         )
 
 
+def _clip_layout_to_non_orthogonal_plot(
+    spec: PlotSpec,
+    layout: SolvedLayout,
+) -> SolvedLayout:
+    """Clip peripheral rooms cleanly against slanted perimeter polygon inset by ext_t."""
+    if spec.plot_shape_kind != "non_orthogonal" or not spec.plot_polygon or len(spec.plot_polygon) < 3:
+        return layout
+
+    plot_poly = orient(Polygon(spec.plot_polygon), 1.0)
+    if not plot_poly.is_valid or plot_poly.is_empty:
+        return layout
+
+    ext_t = layout.external_wall_thickness
+    inner_clip = plot_poly.buffer(-ext_t, join_style=2)
+    if inner_clip.is_empty:
+        inner_clip = plot_poly.buffer(-max(1, ext_t // 2), join_style=2)
+    if inner_clip.is_empty:
+        return layout
+    if hasattr(inner_clip, "geoms"):
+        inner_clip = max(inner_clip.geoms, key=lambda g: g.area)
+
+    for room in layout.rooms:
+        r_poly = unary_union([box(rc.x, rc.y, rc.x2, rc.y2) for rc in room.all_rects])
+        clipped = r_poly.intersection(inner_clip)
+        if clipped.is_empty or clipped.area < 4.0:
+            continue
+        if hasattr(clipped, "geoms"):
+            polys = [g for g in clipped.geoms if g.geom_type == "Polygon" and g.area >= 4.0]
+            if not polys:
+                continue
+            clipped = max(polys, key=lambda g: g.area)
+        if clipped.geom_type != "Polygon":
+            continue
+
+        coords = list(orient(clipped, 1.0).exterior.coords)[:-1]
+        is_rect_box = len(coords) == 4 and abs(clipped.area - r_poly.area) <= 2.0
+        bx1, by1, bx2, by2 = clipped.bounds
+        nx1 = max(0, int(round(bx1)))
+        ny1 = max(0, int(round(by1)))
+        nw = max(1, int(round(bx2 - bx1)))
+        nl = max(1, int(round(by2 - by1)))
+
+        if not is_rect_box and len(coords) >= 3:
+            room.polygon = [(round(float(px), 2), round(float(py), 2)) for px, py in coords]
+            room.x = nx1
+            room.y = ny1
+            room.width = nw
+            room.length = nl
+            old_prefix = room.label.split("\n", 1)[0] if "\n" in room.label else room.label
+            room.label = f"{old_prefix}\n{format_dimension_pair(nw, nl)}"
+        elif abs(clipped.area - r_poly.area) <= 2.0:
+            continue
+        else:
+            rect = RoomRect(x=nx1, y=ny1, width=nw, length=nl)
+            _update_core_rect_and_label(room, rect)
+
+    return layout
+
+
 def _finalize_solved_layout(
     *,
     spec: PlotSpec,
@@ -1889,12 +2042,17 @@ def _finalize_solved_layout(
         open_sides=list(spec.open_sides),
         floor=spec.floor,
         title=spec.title,
+        front_edge=spec.front_edge,
+        plot_shape_kind=spec.plot_shape_kind,
+        plot_polygon=spec.plot_polygon,
+        exclusion_rects=list(spec.exclusion_rects),
         rooms=solved_rooms,
         relationships=topology.relationships,
         staircases=staircases,
         metadata=meta,
     )
-    return shape_layout_voids(spec, layout, rules_engine, allow_dim_relax=allow_dim_relax)
+    layout = shape_layout_voids(spec, layout, rules_engine, allow_dim_relax=allow_dim_relax)
+    return _clip_layout_to_non_orthogonal_plot(spec, layout)
 
 
 class SketchRectifierSolver:
@@ -1927,8 +2085,10 @@ class SketchRectifierSolver:
         front_open_types = set(scfg.front_open_room_types)
 
         inner_w = max(1, plot_w - 2 * ext_t)
-        inner_l = max(1, plot_l - ext_t)
+        inner_l = max(1, plot_l - 2 * ext_t)
         floor_u = sk_cfg.sketch_min_room_floor_units
+        front_edge = spec.front_edge
+        padded_cutouts = _padded_cutouts_from_spec(spec.exclusion_rects, plot_w, plot_l, ext_t)
 
         def _snap(val: float, lo: int, hi: int) -> int:
             snapped = int(round(val / snap) * snap)
@@ -1952,18 +2112,45 @@ class SketchRectifierSolver:
                     mapping[v] = avg
             return mapping
 
-        x_edges = [
-            v for h in spec.room_hints.values() for v in (h.norm_x1, h.norm_x2)
+        cutout_norm_x = [
+            v for ex1, _, ex2, _ in spec.exclusion_rects for v in (ex1 / max(1, plot_w), ex2 / max(1, plot_w))
         ]
-        y_edges = [
-            v for h in spec.room_hints.values() for v in (h.norm_y1, h.norm_y2)
+        cutout_norm_y = [
+            v for _, ey1, _, ey2 in spec.exclusion_rects for v in (ey1 / max(1, plot_l), ey2 / max(1, plot_l))
         ]
+        x_edges = [v for h in spec.room_hints.values() for v in (h.norm_x1, h.norm_x2)] + cutout_norm_x
+        y_edges = [v for h in spec.room_hints.values() for v in (h.norm_y1, h.norm_y2)] + cutout_norm_y
         x_align = _align_coords(x_edges)
         y_align = _align_coords(y_edges)
 
         order_lookup: dict[tuple[str, str], set[str]] = {}
         for ord_rule in spec.spatial_orders:
             order_lookup.setdefault((ord_rule.source, ord_rule.target), set()).add(ord_rule.relation)
+
+        def _point_in_cutout(px: int, py: int) -> bool:
+            return any(co.x < px < co.x2 and co.y < py < co.y2 for co in padded_cutouts)
+
+        # For slanted/non-orthogonal plots, collect inward linear half-planes of angled perimeter walls
+        # so room centroids stay inside the buildable interior before post-solve polygon clipping.
+        angled_halfplanes: list[tuple[int, int, int, int, int, int]] = []
+        if spec.plot_shape_kind == "non_orthogonal" and spec.plot_polygon and len(spec.plot_polygon) >= 3:
+            poly_ccw = orient(Polygon(spec.plot_polygon), 1.0)
+            inner_sl = poly_ccw.buffer(-ext_t, join_style=2)
+            if not inner_sl.is_empty and hasattr(inner_sl, "exterior"):
+                p_cx, p_cy = inner_sl.centroid.x, inner_sl.centroid.y
+                sl_coords = list(inner_sl.exterior.coords)
+                for idx in range(len(sl_coords) - 1):
+                    ax, ay = sl_coords[idx]
+                    bx, by = sl_coords[idx + 1]
+                    dx_e, dy_e = bx - ax, by - ay
+                    if abs(dx_e) > 2.0 and abs(dy_e) > 2.0 and math.hypot(dx_e, dy_e) >= 24.0:
+                        # Outward-normal integer coefficients A*x + B*y + C >= 0 facing centroid
+                        nx_i = int(round(-dy_e * 10.0))
+                        ny_i = int(round(dx_e * 10.0))
+                        ax_i, ay_i = int(round(ax)), int(round(ay))
+                        if nx_i * (int(round(p_cx)) - ax_i) + ny_i * (int(round(p_cy)) - ay_i) < 0:
+                            nx_i, ny_i = -nx_i, -ny_i
+                        angled_halfplanes.append((ax_i, ay_i, nx_i, ny_i, int(round(bx)), int(round(by))))
 
         def _run_attempt(
             enforce_orders: bool,
@@ -1973,14 +2160,14 @@ class SketchRectifierSolver:
             rvars: dict[str, _RoomVars] = {}
             objective_terms: list[cp_model.LinearExpr] = []
 
-            # 1. Decision variables anchored to normalized sketch boxes
+            # 1. Decision variables anchored to native-orientation sketch boxes & cutouts
             for req in spec.rooms:
                 cfg = catalog.get(req.type)
                 is_front_open = req.type in front_open_types
-                x_min = ext_t
-                x_max = plot_w - ext_t
-                y_min = ext_t
-                y_max = plot_l if is_front_open else (plot_l - ext_t)
+                x_min = 0 if (front_edge == "left" and is_front_open) else ext_t
+                x_max = plot_w if (front_edge == "right" and is_front_open) else (plot_w - ext_t)
+                y_min = 0 if (front_edge == "top" and is_front_open) else ext_t
+                y_max = plot_l if (front_edge == "bottom" and is_front_open) else (plot_l - ext_t)
 
                 x = model.NewIntVar(x_min, x_max, f"sk_x_{req.id}")
                 y = model.NewIntVar(y_min, y_max, f"sk_y_{req.id}")
@@ -2005,19 +2192,47 @@ class SketchRectifierSolver:
                 model.Add(y + l <= y_max)
                 rvars[req.id] = _RoomVars(x=x, y=y, w=w, l=l, rot=None)
 
+                # Keep room strictly disjoint from padded exterior cutout notches
+                for cidx, co in enumerate(padded_cutouts):
+                    c_l = model.NewBoolVar(f"cut_l_{req.id}_{cidx}")
+                    c_r = model.NewBoolVar(f"cut_r_{req.id}_{cidx}")
+                    c_a = model.NewBoolVar(f"cut_a_{req.id}_{cidx}")
+                    c_b = model.NewBoolVar(f"cut_b_{req.id}_{cidx}")
+                    model.Add(x + w <= co.x).OnlyEnforceIf(c_l)
+                    model.Add(co.x2 <= x).OnlyEnforceIf(c_r)
+                    model.Add(y + l <= co.y).OnlyEnforceIf(c_a)
+                    model.Add(co.y2 <= y).OnlyEnforceIf(c_b)
+                    model.AddBoolOr([c_l, c_r, c_a, c_b])
+
+                # Keep room centroid safely inside sloped perimeter half-planes when non-orthogonal
+                for ax_i, ay_i, nx_i, ny_i, _, _ in angled_halfplanes:
+                    model.Add(nx_i * (2 * x + w - 2 * ax_i) + ny_i * (2 * y + l - 2 * ay_i) >= 0)
+
                 hint = spec.room_hints.get(req.id)
                 if hint is not None:
                     hx1 = x_align.get(hint.norm_x1, hint.norm_x1)
                     hx2 = x_align.get(hint.norm_x2, hint.norm_x2)
                     hy1 = y_align.get(hint.norm_y1, hint.norm_y1)
                     hy2 = y_align.get(hint.norm_y2, hint.norm_y2)
-                    tx1 = x_min if hint.norm_x1 <= 0.06 else _snap(ext_t + hx1 * inner_w, x_min, x_max - low_w)
-                    tx2 = x_max if hint.norm_x2 >= 0.94 else _snap(ext_t + hx2 * inner_w, x_min + low_w, x_max)
-                    ty1 = y_min if hint.norm_y1 <= 0.06 else _snap(ext_t + hy1 * (plot_l - 2 * ext_t), y_min, y_max - low_l)
-                    if hint.norm_y2 >= 0.92:
-                        ty2 = plot_l if is_front_open else (plot_l - ext_t)
-                    else:
-                        ty2 = _snap(ext_t + hy2 * (plot_l - 2 * ext_t), y_min + low_l, y_max)
+                    span_x = max(1, x_max - x_min)
+                    span_y = max(1, y_max - y_min)
+                    tx1 = x_min if hint.norm_x1 <= 0.06 else _snap(x_min + hx1 * span_x, x_min, x_max - low_w)
+                    tx2 = x_max if hint.norm_x2 >= 0.94 else _snap(x_min + hx2 * span_x, x_min + low_w, x_max)
+                    ty1 = y_min if hint.norm_y1 <= 0.06 else _snap(y_min + hy1 * span_y, y_min, y_max - low_l)
+                    ty2 = y_max if hint.norm_y2 >= 0.94 else _snap(y_min + hy2 * span_y, y_min + low_l, y_max)
+
+                    # Snap room target coordinates flush to nearby cutout boundary walls
+                    for (ex1, ey1, ex2, ey2), co in zip(spec.exclusion_rects, padded_cutouts):
+                        if hint.norm_y1 < (ey2 / max(1, plot_l)) and hint.norm_y2 > (ey1 / max(1, plot_l)):
+                            if ex2 < plot_w and abs(hint.norm_x1 - (ex2 / max(1, plot_w))) <= 0.07:
+                                tx1 = co.x2
+                            if ex1 > 0 and abs(hint.norm_x2 - (ex1 / max(1, plot_w))) <= 0.07:
+                                tx2 = co.x
+                        if hint.norm_x1 < (ex2 / max(1, plot_w)) and hint.norm_x2 > (ex1 / max(1, plot_w)):
+                            if ey2 < plot_l and abs(hint.norm_y1 - (ey2 / max(1, plot_l))) <= 0.07:
+                                ty1 = co.y2
+                            if ey1 > 0 and abs(hint.norm_y2 - (ey1 / max(1, plot_l))) <= 0.07:
+                                ty2 = co.y
 
                     if tx2 <= tx1:
                         tx2 = min(x_max, tx1 + low_w)
@@ -2034,23 +2249,24 @@ class SketchRectifierSolver:
                     model.AddAbsEquality(dy2, (y + l) - ty2)
                     objective_terms.append((dx1 + dx2 + dy1 + dy2) * 14)
 
-                    if hint.norm_x1 <= 0.06:
+                    mid_y_est = (ty1 + ty2) // 2
+                    mid_x_est = (tx1 + tx2) // 2
+                    if hint.norm_x1 <= 0.06 and not _point_in_cutout(x_min + 1, mid_y_est):
                         fl_l = model.NewBoolVar(f"sk_fll_{req.id}")
-                        model.Add(x == ext_t).OnlyEnforceIf(fl_l)
-                        objective_terms.append(fl_l.Not() * 450)
-                    if hint.norm_x2 >= 0.94:
+                        model.Add(x == x_min).OnlyEnforceIf(fl_l)
+                        objective_terms.append(fl_l.Not() * (550 if front_edge == "left" else 450))
+                    if hint.norm_x2 >= 0.94 and not _point_in_cutout(x_max - 1, mid_y_est):
                         fl_r = model.NewBoolVar(f"sk_flr_{req.id}")
-                        model.Add(x + w == plot_w - ext_t).OnlyEnforceIf(fl_r)
-                        objective_terms.append(fl_r.Not() * 450)
-                    if hint.norm_y1 <= 0.06:
+                        model.Add(x + w == x_max).OnlyEnforceIf(fl_r)
+                        objective_terms.append(fl_r.Not() * (550 if front_edge == "right" else 450))
+                    if hint.norm_y1 <= 0.06 and not _point_in_cutout(mid_x_est, y_min + 1):
                         fl_t = model.NewBoolVar(f"sk_flt_{req.id}")
-                        model.Add(y == ext_t).OnlyEnforceIf(fl_t)
-                        objective_terms.append(fl_t.Not() * 450)
-                    if hint.norm_y2 >= 0.92:
+                        model.Add(y == y_min).OnlyEnforceIf(fl_t)
+                        objective_terms.append(fl_t.Not() * (550 if front_edge == "top" else 450))
+                    if hint.norm_y2 >= 0.92 and not _point_in_cutout(mid_x_est, y_max - 1):
                         fl_b = model.NewBoolVar(f"sk_flb_{req.id}")
-                        target_front_y = plot_l if is_front_open else (plot_l - ext_t)
-                        model.Add(y + l == target_front_y).OnlyEnforceIf(fl_b)
-                        objective_terms.append(fl_b.Not() * 550)
+                        model.Add(y + l == y_max).OnlyEnforceIf(fl_b)
+                        objective_terms.append(fl_b.Not() * (550 if front_edge == "bottom" else 450))
 
                 if spec.sketch_faithful and (low_w < min_w or low_l < min_l):
                     sw = model.NewBoolVar(f"sk_cmw_{req.id}")

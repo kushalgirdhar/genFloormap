@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from enum import Enum
+import math
 import re
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
-from shapely.geometry import box
+from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 
 if TYPE_CHECKING:
@@ -521,6 +522,9 @@ class SketchConfig(BaseModel):
     sketch_min_room_floor_units: int = 48
     l_shape_area_ratio_threshold: float = 0.78
     min_wall_contact_ratio: float = 0.12
+    orthogonal_angle_snap_deg: float = 18.0
+    min_cutout_area_ratio: float = 0.04
+    bleed_suppress_enabled: bool = True
 
 
 class SketchNormRect(BaseModel):
@@ -574,7 +578,12 @@ class SketchDraft(BaseModel):
     plot_text: str = "30x50"
     open_sides: list[PlotSide] = Field(default_factory=lambda: [PlotSide.FRONT])
     front_edge_detected: Literal["top", "bottom", "left", "right"] = "bottom"
+    front_edge: Literal["top", "bottom", "left", "right"] = "bottom"
+    plot_shape_kind: Literal["rectangle", "orthogonal_polygon", "non_orthogonal"] = "rectangle"
+    plot_polygon_norm: list[tuple[float, float]] | None = None
+    exclusion_rects_norm: list[SketchNormRect] = Field(default_factory=list)
     gate_hint_x: float | None = None
+    gate_hint_pos: float | None = None
     rooms: list[SketchRoomHint] = Field(default_factory=list)
     spatial_orders: list[SketchSpatialOrder] = Field(default_factory=list)
     touching_pairs: list[SketchTouchingPair] = Field(default_factory=list)
@@ -620,6 +629,10 @@ class PlotSpec(BaseModel):
     floor: str = "ground floor"
     external_wall_thickness: int = Field(default=18, ge=0)
     internal_wall_thickness: int = Field(default=9, ge=0)
+    front_edge: Literal["top", "bottom", "left", "right"] = "bottom"
+    plot_shape_kind: Literal["rectangle", "orthogonal_polygon", "non_orthogonal"] = "rectangle"
+    plot_polygon: list[tuple[int, int]] | None = None
+    exclusion_rects: list[tuple[int, int, int, int]] = Field(default_factory=list)
     rooms: list[RoomRequirement]
     relationships: list[RelationshipRule] = Field(default_factory=list)
     title: str | None = None
@@ -681,6 +694,7 @@ class SolvedRoom(BaseModel):
     width: int = Field(gt=0)
     length: int = Field(gt=0)
     rects: list[RoomRect] = Field(default_factory=list)
+    polygon: list[tuple[float, float]] | None = None
     dimension_type: Literal["clear_internal"] = "clear_internal"
     zones: list[ZoneName] = Field(default_factory=list)
     wall_ids: list[str] = Field(default_factory=list)
@@ -709,11 +723,14 @@ class SolvedRoom(BaseModel):
 class WallSegment(BaseModel):
     id: str
     kind: WallKind
-    orientation: Literal["horizontal", "vertical"]
+    orientation: Literal["horizontal", "vertical", "angled"]
     x1: int
     y1: int
     x2: int
     y2: int
+    p1: tuple[float, float] | None = None
+    p2: tuple[float, float] | None = None
+    normal_vec: tuple[float, float] | None = None
     thickness: int = Field(ge=0)
     room_ids: list[str] = Field(default_factory=list)
     exterior_side: PlotSide | None = None
@@ -735,6 +752,9 @@ class DoorOpening(BaseModel):
     y1: int
     x2: int
     y2: int
+    p1: tuple[float, float] | None = None
+    p2: tuple[float, float] | None = None
+    normal_vec: tuple[float, float] | None = None
     opening_direction: Literal["north", "south", "east", "west"]
     hinge_at_end: bool = False
     swing_direction: Literal["clockwise", "counterclockwise"] = "clockwise"
@@ -754,6 +774,9 @@ class WindowOpening(BaseModel):
     y1: int
     x2: int
     y2: int
+    p1: tuple[float, float] | None = None
+    p2: tuple[float, float] | None = None
+    normal_vec: tuple[float, float] | None = None
     room_id: str
     exterior_or_ots: str
     is_ventilator: bool = False
@@ -775,6 +798,10 @@ class SolvedLayout(BaseModel):
     open_sides: list[PlotSide] = Field(default_factory=lambda: [PlotSide.FRONT])
     floor: str = "ground floor"
     title: str | None = None
+    front_edge: Literal["top", "bottom", "left", "right"] = "bottom"
+    plot_shape_kind: Literal["rectangle", "orthogonal_polygon", "non_orthogonal"] = "rectangle"
+    plot_polygon: list[tuple[int, int]] | None = None
+    exclusion_rects: list[tuple[int, int, int, int]] = Field(default_factory=list)
     rooms: list[SolvedRoom]
     relationships: list[RelationshipRule] = Field(default_factory=list)
     staircases: list[StaircaseSpec] = Field(default_factory=list)
@@ -876,33 +903,58 @@ def validate_geometry_gate(
         units_to_inches(px2),
         units_to_inches(py2),
     )
+    plot_poly = plot_box
+    if layout.plot_polygon and len(layout.plot_polygon) >= 3:
+        cand = Polygon([(units_to_inches(x), units_to_inches(y)) for x, y in layout.plot_polygon])
+        if cand.is_valid and not cand.is_empty:
+            plot_poly = cand
+    cutout_boxes = [
+        box(
+            units_to_inches(ex1),
+            units_to_inches(ey1),
+            units_to_inches(ex2),
+            units_to_inches(ey2),
+        )
+        for ex1, ey1, ex2, ey2 in layout.exclusion_rects
+        if ex2 > ex1 and ey2 > ey1
+    ]
 
     # 1. Room polygon validity, non-overlap, and plot containment
     room_polys = []
     for room in layout.rooms:
-        poly = unary_union(
-            [
-                box(
-                    units_to_inches(rc.x),
-                    units_to_inches(rc.y),
-                    units_to_inches(rc.x2),
-                    units_to_inches(rc.y2),
-                )
-                for rc in room.all_rects
-            ]
-        )
+        if room.polygon and len(room.polygon) >= 3:
+            poly = Polygon([(units_to_inches(px), units_to_inches(py)) for px, py in room.polygon])
+        else:
+            poly = unary_union(
+                [
+                    box(
+                        units_to_inches(rc.x),
+                        units_to_inches(rc.y),
+                        units_to_inches(rc.x2),
+                        units_to_inches(rc.y2),
+                    )
+                    for rc in room.all_rects
+                ]
+            )
         if not poly.is_valid or poly.is_empty:
             report.add_error(
                 "INVALID_ROOM_POLYGON",
                 f"Room '{room.id}' has an invalid shape (for example: zero width or length).",
                 [room.id],
             )
-        if not plot_box.covers(poly):
+        if not plot_poly.buffer(1e-2).covers(poly):
             report.add_error(
                 "ROOM_OUTSIDE_PLOT",
                 f"Room '{room.id}' steps outside the plot boundaries.",
                 [room.id],
             )
+        for ex_box in cutout_boxes:
+            if poly.intersection(ex_box).area > 1e-6:
+                report.add_error(
+                    "CUTOUT_OVERLAP",
+                    f"Room '{room.id}' overlaps an empty exterior cutout notch.",
+                    [room.id],
+                )
         room_polys.append((room.id, poly))
 
     for i in range(len(room_polys)):
@@ -910,7 +962,7 @@ def validate_geometry_gate(
         for j in range(i + 1, len(room_polys)):
             id_b, pb = room_polys[j]
             inter = pa.intersection(pb)
-            if inter.area > 1e-6:
+            if inter.area > 1e-4:
                 report.add_error(
                     "GEOMETRY_ROOM_OVERLAP",
                     f"Rooms '{id_a}' and '{id_b}' overlap by {round(inter.area / 144.0, 2)} sq.ft instead of leaving a wall gap.",
@@ -921,22 +973,40 @@ def validate_geometry_gate(
     wall_map = {w.id: w for w in geom_model.walls}
     seen_shared_keys: set[tuple] = set()
     for w in geom_model.walls:
-        if w.x2 <= w.x1 or w.y2 <= w.y1:
-            report.add_error("INVALID_WALL_BOUNDS", f"Wall '{w.id}' has zero thickness or length.")
-            continue
-        wpoly = box(
-            units_to_inches(w.x1),
-            units_to_inches(w.y1),
-            units_to_inches(w.x2),
-            units_to_inches(w.y2),
-        )
+        if w.orientation == "angled" and w.p1 is not None and w.p2 is not None:
+            seg_len = math.hypot(w.p2[0] - w.p1[0], w.p2[1] - w.p1[1])
+            if seg_len <= 1e-3 or w.thickness <= 0:
+                report.add_error("INVALID_WALL_BOUNDS", f"Wall '{w.id}' has zero thickness or length.")
+                continue
+            wpoly = LineString(
+                [
+                    (units_to_inches(w.p1[0]), units_to_inches(w.p1[1])),
+                    (units_to_inches(w.p2[0]), units_to_inches(w.p2[1])),
+                ]
+            ).buffer(units_to_inches(w.thickness) / 2.0, cap_style=2, join_style=2)
+            key = ("angled", round(w.p1[0], 2), round(w.p1[1], 2), round(w.p2[0], 2), round(w.p2[1], 2))
+        else:
+            if w.x2 <= w.x1 or w.y2 <= w.y1:
+                report.add_error("INVALID_WALL_BOUNDS", f"Wall '{w.id}' has zero thickness or length.")
+                continue
+            wpoly = box(
+                units_to_inches(w.x1),
+                units_to_inches(w.y1),
+                units_to_inches(w.x2),
+                units_to_inches(w.y2),
+            )
+            key = (w.orientation, w.x1, w.y1, w.x2, w.y2)
         if not wpoly.is_valid:
             report.add_error("INVALID_WALL_POLYGON", f"Wall '{w.id}' formed an invalid geometry.")
 
-        key = (w.orientation, w.x1, w.y1, w.x2, w.y2)
         if key in seen_shared_keys:
             report.add_error("DUPLICATE_WALL", f"Two overlapping wall segments were created at the exact same location.")
         seen_shared_keys.add(key)
+
+    def _wall_length_u(w: WallSegment) -> float:
+        if w.orientation == "angled" and w.p1 is not None and w.p2 is not None:
+            return math.hypot(w.p2[0] - w.p1[0], w.p2[1] - w.p1[1])
+        return float((w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1))
 
     # 3. Doors & windows must fit strictly inside host walls and not collide on same wall
     openings_by_wall: dict[str, list[tuple[str, int, int]]] = {}
@@ -948,12 +1018,12 @@ def validate_geometry_gate(
                 f"Door '{door.id}' between '{door.connected_rooms[0]}' and '{door.connected_rooms[1]}' has no host wall.",
             )
             continue
-        wall_len = (w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1)
-        if door.position_along_wall < 0 or door.position_along_wall + door.width > wall_len:
+        wall_len = _wall_length_u(w)
+        if door.position_along_wall < 0 or door.position_along_wall + door.width > wall_len + 1e-3:
             report.add_error(
                 "DOOR_OUTSIDE_WALL",
                 f"Door '{door.id}' ({format_imperial(door.width)} wide) between '{door.connected_rooms[0]}' and "
-                f"'{door.connected_rooms[1]}' extends past its {format_imperial(wall_len)} wall.",
+                f"'{door.connected_rooms[1]}' extends past its {format_imperial(int(round(wall_len)))} wall.",
                 list(door.connected_rooms),
             )
         openings_by_wall.setdefault(w.id, []).append(
@@ -965,12 +1035,12 @@ def validate_geometry_gate(
         if not w:
             report.add_error("ORPHAN_WINDOW", f"Window '{win.id}' for '{win.room_id}' has no host wall.")
             continue
-        wall_len = (w.x2 - w.x1) if w.orientation == "horizontal" else (w.y2 - w.y1)
-        if win.position_along_wall < 0 or win.position_along_wall + win.width > wall_len:
+        wall_len = _wall_length_u(w)
+        if win.position_along_wall < 0 or win.position_along_wall + win.width > wall_len + 1e-3:
             report.add_error(
                 "WINDOW_OUTSIDE_WALL",
                 f"Window '{win.id}' ({format_imperial(win.width)} wide) for '{win.room_id}' extends past its "
-                f"{format_imperial(wall_len)} wall.",
+                f"{format_imperial(int(round(wall_len)))} wall.",
                 [win.room_id],
             )
         openings_by_wall.setdefault(w.id, []).append(
@@ -1016,8 +1086,12 @@ def validate_geometry_gate(
 
 def room_to_payload(room: SolvedRoom) -> dict[str, Any]:
     """Serialize a SolvedRoom into genFloormap's standard JSON room payload."""
-    area_sqft = sum(units_to_sqft(rc.width, rc.length) for rc in room.all_rects)
-    return {
+    if room.polygon and len(room.polygon) >= 3:
+        poly = Polygon(room.polygon)
+        area_sqft = (poly.area / (24.0 * 24.0)) if (poly.is_valid and poly.area > 0) else sum(units_to_sqft(rc.width, rc.length) for rc in room.all_rects)
+    else:
+        area_sqft = sum(units_to_sqft(rc.width, rc.length) for rc in room.all_rects)
+    out: dict[str, Any] = {
         "id": room.id,
         "type": room.type.value,
         "category": room.category.value,
@@ -1037,3 +1111,9 @@ def room_to_payload(room: SolvedRoom) -> dict[str, Any]:
             for rc in room.all_rects
         ],
     }
+    if room.polygon and len(room.polygon) >= 3:
+        out["polygon_inches"] = [
+            [round(units_to_inches(px), 2), round(units_to_inches(py), 2)]
+            for px, py in room.polygon
+        ]
+    return out

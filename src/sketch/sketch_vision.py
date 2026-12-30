@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 from pathlib import Path
 import re
@@ -11,6 +11,8 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
+from shapely.geometry import Polygon, box
+from shapely.ops import unary_union
 
 from src.core.models import (
     PlotSide,
@@ -25,6 +27,7 @@ from src.core.rules import (
     RoomCatalog,
     compute_spatial_orders,
     infer_front_edge_from_perimeter,
+    plot_side_to_canvas_edge,
 )
 from src.sketch.sketch_ocr import (
     OCRToken,
@@ -37,7 +40,7 @@ from src.sketch.sketch_ocr import (
 
 @dataclass
 class RectifiedSketch:
-    """Warped top-down sketch image, binary ink mask, and inner plot pixel bounds."""
+    """Deskewed top-down sketch image, binary ink mask, plot bounds, and outer polygon."""
 
     warped_bgr: np.ndarray
     warped_ink: np.ndarray
@@ -45,6 +48,10 @@ class RectifiedSketch:
     plot_y1: int
     plot_x2: int
     plot_y2: int
+    plot_mask: np.ndarray | None = None
+    plot_polygon_norm: list[tuple[float, float]] | None = None
+    exclusion_rects_norm: list[SketchNormRect] = field(default_factory=list)
+    has_slanted_edge: bool = False
 
 
 def load_and_orient_image(source: str | Path | bytes | np.ndarray, max_dim: int = 2048) -> np.ndarray:
@@ -69,132 +76,489 @@ def load_and_orient_image(source: str | Path | bytes | np.ndarray, max_dim: int 
     return bgr
 
 
-def normalize_paper_and_ink_mask(image_bgr: np.ndarray) -> np.ndarray:
-    """Remove uneven paper lighting/shadows and extract a clean binary ink mask (255 = ink)."""
+def normalize_paper_and_ink_mask(
+    image_bgr: np.ndarray,
+    suppress_bleed: bool = True,
+) -> np.ndarray:
+    """Remove uneven shadows & reverse-page bleed-through, returning a clean ink mask (255 = ink)."""
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    # Estimate smooth paper illumination background
     bg_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
     dilated = cv2.dilate(gray, bg_kernel)
     bg = cv2.medianBlur(dilated, 21)
     norm = cv2.divide(gray, bg, scale=255)
-    norm = cv2.GaussianBlur(norm, (3, 3), 0)
+    norm_blur = cv2.GaussianBlur(norm, (3, 3), 0)
 
+    c_val = 12 if suppress_bleed else 10
     ink = cv2.adaptiveThreshold(
-        norm,
+        norm_blur,
         255,
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY_INV,
         35,
-        10,
+        c_val,
     )
-    # Strip single-pixel camera grain
     ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+
+    if suppress_bleed:
+        # Hysteresis filter: keep connected strokes only if they contain real dark pen pixels,
+        # dropping pale reverse-side notebook bleed-through.
+        otsu_t, _ = cv2.threshold(norm_blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        dark_cutoff = min(225, max(175, int(otsu_t) + 12))
+        n_cc, cc_map, _, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+        min_per_comp = np.full(n_cc, 255, dtype=np.int32)
+        np.minimum.at(min_per_comp, cc_map, norm_blur)
+        keep = min_per_comp <= dark_cutoff
+        keep[0] = False
+        filtered = np.where(keep[cc_map], np.uint8(255), np.uint8(0))
+        if int((filtered > 0).sum()) >= max(200, int(0.0015 * ink.size)):
+            ink = filtered
+
     return ink
 
 
-def _order_quad_points(pts: np.ndarray) -> np.ndarray:
-    """Order 4 points strictly as [top-left, top-right, bottom-right, bottom-left]."""
-    rect = np.zeros((4, 2), dtype=np.float32)
-    s = pts.sum(axis=1)
-    diff = np.diff(pts, axis=1).reshape(-1)
-    rect[0] = pts[np.argmin(s)]
-    rect[2] = pts[np.argmax(s)]
-    rect[1] = pts[np.argmin(diff)]
-    rect[3] = pts[np.argmax(diff)]
-    return rect
+def _estimate_skew_angle_deg(ink_mask: np.ndarray, max_snap_deg: float = 18.0) -> float:
+    """Estimate global camera tilt near 0/90 degrees from dominant Hough line segments."""
+    h, w = ink_mask.shape[:2]
+    min_len = max(40, min(h, w) // 10)
+    lines = cv2.HoughLinesP(
+        ink_mask,
+        rho=1,
+        theta=np.pi / 180.0,
+        threshold=70,
+        minLineLength=min_len,
+        maxLineGap=14,
+    )
+    if lines is None or len(lines) == 0:
+        return 0.0
+
+    angles: list[float] = []
+    weights: list[float] = []
+    for seg in lines[:, 0, :]:
+        x1, y1, x2, y2 = int(seg[0]), int(seg[1]), int(seg[2]), int(seg[3])
+        dx, dy = float(x2 - x1), float(y2 - y1)
+        length = float(np.hypot(dx, dy))
+        if length < min_len:
+            continue
+        ang = float(np.degrees(np.arctan2(dy, dx)))
+        # Fold onto (-45, 45] so horizontal and vertical walls vote consistently
+        folded = ((ang + 45.0) % 90.0) - 45.0
+        if abs(folded) <= max_snap_deg:
+            angles.append(folded)
+            weights.append(length)
+
+    if not angles:
+        return 0.0
+    # Weighted median rejects skewed diagonal artifacts robustly
+    order = np.argsort(angles)
+    sorted_a = np.array(angles)[order]
+    sorted_w = np.array(weights)[order]
+    cum_w = np.cumsum(sorted_w)
+    med_idx = int(np.searchsorted(cum_w, 0.5 * cum_w[-1]))
+    return float(sorted_a[min(med_idx, len(sorted_a) - 1)])
 
 
-def _find_outer_plot_quad(ink_mask: np.ndarray) -> np.ndarray:
-    """Locate the 4 corners of the hand-drawn outer plot boundary."""
+def _rotate_bgr_preserve(image_bgr: np.ndarray, angle_deg: float) -> np.ndarray:
+    """Apply similarity rotation expanding canvas with replicated paper edges (zero hard frames)."""
+    if abs(angle_deg) < 1.0:
+        return image_bgr.copy()
+    h, w = image_bgr.shape[:2]
+    cx, cy = w / 2.0, h / 2.0
+    mat = cv2.getRotationMatrix2D((cx, cy), angle_deg, 1.0)
+    cos_v = abs(mat[0, 0])
+    sin_v = abs(mat[0, 1])
+    new_w = int(np.ceil((h * sin_v) + (w * cos_v)))
+    new_h = int(np.ceil((h * cos_v) + (w * sin_v)))
+    mat[0, 2] += (new_w / 2.0) - cx
+    mat[1, 2] += (new_h / 2.0) - cy
+    return cv2.warpAffine(
+        image_bgr,
+        mat,
+        (new_w, new_h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
+
+def _find_outer_plot_contour(ink_mask: np.ndarray) -> np.ndarray | None:
+    """Locate the drawn outer plot boundary contour via RETR_TREE hierarchy (ignoring page frames)."""
     h, w = ink_mask.shape[:2]
     img_area = float(h * w)
-    closed = cv2.morphologyEx(
-        ink_mask,
-        cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
-    )
-    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    best_contour = None
-    best_area = 0.0
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        if area < 0.08 * img_area or area > 0.96 * img_area:
-            continue
-        x, y, bw, bh = cv2.boundingRect(cnt)
-        # Skip thin edge artifacts touching full image border
-        if bw > 0.98 * w and bh > 0.98 * h:
-            continue
-        if area > best_area:
-            best_area = area
-            best_contour = cnt
+    # Strip full-width/full-height thin ruled notebook lines near borders before closing
+    cleaned = ink_mask.copy()
+    n_cc, cc_map, cc_stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
+    for cid in range(1, n_cc):
+        cx, cy, cw, ch, area = [int(v) for v in cc_stats[cid]]
+        # Thin full-span ruled line or isolated paper edge bar not closing a tall shape
+        if (cw > 0.88 * w and ch <= max(14, int(0.025 * h))) or (ch > 0.88 * h and cw <= max(14, int(0.025 * w))):
+            cleaned[cc_map == cid] = 0
 
-    if best_contour is None:
-        # Fallback to tight margin rectangle if paper is already straight/cropped
-        m_x, m_y = int(0.05 * w), int(0.05 * h)
-        return np.array(
-            [[m_x, m_y], [w - m_x, m_y], [w - m_x, h - m_y], [m_x, h - m_y]],
-            dtype=np.float32,
+    for ksize in (7, 11):
+        closed = cv2.morphologyEx(
+            cleaned,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize)),
         )
+        contours, hierarchy = cv2.findContours(closed, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours or hierarchy is None:
+            continue
+        hier = hierarchy[0]  # shape (N, 4): [next, prev, first_child, parent]
+        areas = [float(cv2.contourArea(cnt)) for cnt in contours]
 
-    peri = cv2.arcLength(best_contour, True)
-    for eps_factor in (0.02, 0.03, 0.04, 0.05, 0.015):
-        approx = cv2.approxPolyDP(best_contour, eps_factor * peri, True)
-        if len(approx) == 4:
-            return _order_quad_points(approx.reshape(4, 2).astype(np.float32))
+        def _is_valid_plot_cand(idx: int) -> bool:
+            area = areas[idx]
+            if area < 0.06 * img_area or area > 0.92 * img_area:
+                return False
+            _, _, bw, bh = cv2.boundingRect(contours[idx])
+            if bw > 0.96 * w and bh > 0.96 * h:
+                return False
+            if bw < 0.15 * w or bh < 0.15 * h:
+                return False
+            return True
 
-    # Fallback: extreme hull corners when hand-drawn walls bow outward/inward
-    hull = cv2.convexHull(best_contour).reshape(-1, 2).astype(np.float32)
-    return _order_quad_points(hull)
+        def _child_room_info(idx: int) -> tuple[int, float]:
+            """Count interior room-sized descendant loops directly belonging to contour idx."""
+            p_area = max(1.0, areas[idx])
+            n_rooms = 0
+            sum_room_area = 0.0
+            child = int(hier[idx][2])
+            while child != -1:
+                c_area = areas[child]
+                if 0.015 * p_area <= c_area <= 0.88 * p_area:
+                    # Also check if this child itself contains sub-rooms (i.e. outer page frame wrapping plot)
+                    sub_rooms = 0
+                    sub = int(hier[child][2])
+                    while sub != -1:
+                        if areas[sub] >= 0.02 * max(1.0, c_area):
+                            sub_rooms += 1
+                        sub = int(hier[sub][0])
+                    if sub_rooms >= 2:
+                        # Prefer returning inner plot loop info when evaluating
+                        pass
+                    n_rooms += 1
+                    sum_room_area += c_area
+                child = int(hier[child][0])
+            return n_rooms, sum_room_area / p_area
+
+        # Prefer contour wrapping >= 2 closed interior rooms with minimal empty border waste;
+        # avoid descending into single room cells when their parent is a multi-room building.
+        best_idx: int | None = None
+        best_score = -1.0
+        for idx in range(len(contours)):
+            if not _is_valid_plot_cand(idx):
+                continue
+            n_rooms, fill_ratio = _child_room_info(idx)
+            # Check if a single child is ALREADY a multi-room building contour (page frame vs plot)
+            wraps_nested_building = False
+            child = int(hier[idx][2])
+            while child != -1:
+                if _is_valid_plot_cand(child):
+                    cn_rooms, _ = _child_room_info(child)
+                    if cn_rooms >= 2:
+                        wraps_nested_building = True
+                        break
+                child = int(hier[child][0])
+            if wraps_nested_building:
+                continue
+
+            if n_rooms >= 2:
+                # Score favors higher child room fill ratio and larger building area
+                score = (fill_ratio * 2.5) + (areas[idx] / img_area)
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+
+        if best_idx is not None:
+            return contours[best_idx]
+
+        # Fallback: largest valid contour if sketch has no internal closed room divisions
+        valid_idxs = [i for i in range(len(contours)) if _is_valid_plot_cand(i)]
+        if valid_idxs:
+            return contours[max(valid_idxs, key=lambda i: areas[i])]
+    return None
+
+
+def _snap_edge_01(val: float, snap_tol: float = 0.03) -> float:
+    if val <= snap_tol:
+        return 0.0
+    if val >= 1.0 - snap_tol:
+        return 1.0
+    return round(val, 4)
+
+
+def _extract_orthogonal_cutouts_and_polygon(
+    contour_mask: np.ndarray,
+    min_cutout_area_ratio: float = 0.04,
+) -> tuple[list[tuple[float, float]] | None, list[SketchNormRect]]:
+    """Decompose exterior empty cutouts inside bbox into clean axis-aligned exclusion_rects."""
+    rh, rw = contour_mask.shape[:2]
+    if rh <= 0 or rw <= 0:
+        return None, []
+
+    bbox_area = float(rh * rw)
+    empty_raw = ((contour_mask == 0).astype(np.uint8)) * 255
+    # Strip thin hand-drawn wall-bowing wedges/margins (< 12% span) so only true setbacks remain
+    k_w = max(10, int(round(0.11 * rw)))
+    k_h = max(10, int(round(0.11 * rh)))
+    empty_opened = cv2.morphologyEx(empty_raw, cv2.MORPH_OPEN, np.ones((k_h, k_w), np.uint8))
+    n_cc, cc_map, stats, _ = cv2.connectedComponentsWithStats((empty_opened > 0).astype(np.uint8), connectivity=4)
+
+    raw_rects: list[SketchNormRect] = []
+    edge_tol_x = max(8, int(round(0.05 * rw)))
+    edge_tol_y = max(8, int(round(0.05 * rh)))
+    min_span_w = max(10, int(round(0.12 * rw)))
+    min_span_h = max(10, int(round(0.12 * rh)))
+    for cid in range(1, n_cc):
+        ex, ey, ew, eh, area = [int(v) for v in stats[cid]]
+        touches_bbox = (
+            ex <= edge_tol_x
+            or ey <= edge_tol_y
+            or (ex + ew) >= rw - edge_tol_x
+            or (ey + eh) >= rh - edge_tol_y
+        )
+        if not touches_bbox:
+            continue
+        if float(area) / bbox_area < min_cutout_area_ratio:
+            continue
+        if ew < min_span_w or eh < min_span_h:
+            continue
+        fill = float(area) / float(max(1, ew * eh))
+        if fill < 0.60:
+            continue
+
+        comp_roi = (cc_map[ey : ey + eh, ex : ex + ew] == cid)
+        row_widths = comp_roi.sum(axis=1)
+        nz_widths = row_widths[row_widths > 0]
+        if len(nz_widths) == 0:
+            continue
+
+        q10, q90 = float(np.percentile(nz_widths, 10)), float(np.percentile(nz_widths, 90))
+        if (q90 - q10) <= 0.25 * ew:
+            # Reject triangular perspective/skew wedges (< 78% rectangular fill)
+            if fill < 0.78:
+                continue
+            rx1 = _snap_edge_01(float(ex) / rw)
+            ry1 = _snap_edge_01(float(ey) / rh)
+            rx2 = _snap_edge_01(float(ex + ew) / rw)
+            ry2 = _snap_edge_01(float(ey + eh) / rh)
+            if rx2 > rx1 and ry2 > ry1:
+                raw_rects.append(SketchNormRect(x1=rx1, y1=ry1, x2=rx2, y2=ry2))
+        else:
+            # Stepped notch: slice into horizontal bands where width jumps, each band must be >= 12% span
+            step_thresh = max(4, int(round(0.14 * rw)))
+            bands: list[tuple[int, int]] = []
+            b_start = 0
+            ref_w = int(row_widths[0])
+            for r_idx in range(1, eh):
+                if abs(int(row_widths[r_idx]) - ref_w) > step_thresh and (r_idx - b_start) >= min_span_h:
+                    bands.append((b_start, r_idx))
+                    b_start = r_idx
+                    ref_w = int(row_widths[r_idx])
+            bands.append((b_start, eh))
+
+            for bs, be in bands:
+                sub = comp_roi[bs:be, :]
+                _, xs_s = np.where(sub)
+                if len(xs_s) == 0:
+                    continue
+                sx1 = ex + int(xs_s.min())
+                sx2 = ex + int(xs_s.max()) + 1
+                sub_w = sx2 - sx1
+                sub_h = be - bs
+                if sub_w < min_span_w or sub_h < min_span_h:
+                    continue
+                sub_area = float(sub.sum())
+                if sub_area / float(max(1, sub_w * sub_h)) < 0.75:
+                    continue
+                if sub_area / bbox_area < min_cutout_area_ratio:
+                    continue
+                rx1 = _snap_edge_01(float(sx1) / rw)
+                ry1 = _snap_edge_01(float(ey + bs) / rh)
+                rx2 = _snap_edge_01(float(sx2) / rw)
+                ry2 = _snap_edge_01(float(ey + be) / rh)
+                if rx2 > rx1 and ry2 > ry1:
+                    raw_rects.append(SketchNormRect(x1=rx1, y1=ry1, x2=rx2, y2=ry2))
+
+    if not raw_rects:
+        return None, []
+
+    plot_geom = box(0.0, 0.0, 1.0, 1.0).difference(
+        unary_union([box(r.x1, r.y1, r.x2, r.y2) for r in raw_rects])
+    )
+    if plot_geom.is_empty or plot_geom.geom_type != "Polygon" or not plot_geom.is_valid:
+        return None, []
+
+    coords = [(round(float(x), 4), round(float(y), 4)) for x, y in list(plot_geom.exterior.coords)[:-1]]
+    if len(coords) < 4:
+        return None, []
+    return coords, raw_rects
+
+
+def _extract_non_orthogonal_polygon(
+    contour: np.ndarray,
+    px1: int,
+    py1: int,
+    pw: int,
+    ph: int,
+) -> list[tuple[float, float]] | None:
+    """Extract a clean normalized multi-vertex polygon preserving diagonal/slanted outer walls."""
+    peri = float(cv2.arcLength(contour, True))
+    if peri <= 0.0 or pw <= 0 or ph <= 0:
+        return None
+
+    chosen: np.ndarray | None = None
+    for eps in (0.015, 0.02, 0.012, 0.025):
+        approx = cv2.approxPolyDP(contour, eps * peri, True).reshape(-1, 2)
+        if 3 <= len(approx) <= 10:
+            chosen = approx
+            break
+    if chosen is None:
+        chosen = cv2.approxPolyDP(contour, 0.02 * peri, True).reshape(-1, 2)
+    if len(chosen) < 3:
+        return None
+
+    def _clamp_edge(v: float, tol: float = 0.045) -> float:
+        if v <= tol:
+            return 0.0
+        if v >= 1.0 - tol:
+            return 1.0
+        return round(max(0.0, min(1.0, v)), 4)
+
+    pts = [
+        (_clamp_edge(float(pt[0] - px1) / pw), _clamp_edge(float(pt[1] - py1) / ph))
+        for pt in chosen
+    ]
+    dedup: list[tuple[float, float]] = []
+    for pt in pts:
+        if not dedup or np.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1]) >= 0.02:
+            dedup.append(pt)
+    if len(dedup) >= 2 and np.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) < 0.02:
+        dedup.pop()
+    if len(dedup) < 3:
+        return None
+
+    poly = Polygon(dedup)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    if poly.is_empty or poly.geom_type != "Polygon" or poly.area < 0.30:
+        return None
+    coords = [(round(float(x), 4), round(float(y), 4)) for x, y in list(poly.exterior.coords)[:-1]]
+    return coords if len(coords) >= 3 else None
+
+
+def _has_significant_diagonal_edge(
+    contour: np.ndarray,
+    pw: int,
+    ph: int,
+    diag_thresh_deg: float = 12.0,
+) -> bool:
+    """True when the simplified outer contour has a substantial slanted edge (non-orthogonal)."""
+    peri = float(cv2.arcLength(contour, True))
+    if peri <= 0.0:
+        return False
+    approx = cv2.approxPolyDP(contour, 0.015 * peri, True).reshape(-1, 2)
+    if len(approx) < 3:
+        return False
+    min_wall_len = max(24.0, 0.22 * float(min(pw, ph)))
+    for i in range(len(approx)):
+        x1, y1 = int(approx[i][0]), int(approx[i][1])
+        x2, y2 = int(approx[(i + 1) % len(approx)][0]), int(approx[(i + 1) % len(approx)][1])
+        seg_len = float(np.hypot(x2 - x1, y2 - y1))
+        if seg_len < min_wall_len:
+            continue
+        ang = float(np.degrees(np.arctan2(y2 - y1, x2 - x1)))
+        folded = abs(((ang + 45.0) % 90.0) - 45.0)
+        if folded > diag_thresh_deg:
+            return True
+    return False
 
 
 def detect_outer_plot_and_rectify(
     image_bgr: np.ndarray,
     ink_mask: np.ndarray,
     pad_ratio: float = 0.16,
+    max_angle_snap_deg: float = 18.0,
+    min_cutout_area_ratio: float = 0.04,
+    suppress_bleed: bool = True,
 ) -> RectifiedSketch:
-    """Warp the skewed photo into a flat top-down view preserving outer margin annotations."""
-    quad = _find_outer_plot_quad(ink_mask)
-    tl, tr, br, bl = quad
-    width_top = np.linalg.norm(tr - tl)
-    width_bot = np.linalg.norm(br - bl)
-    height_left = np.linalg.norm(bl - tl)
-    height_right = np.linalg.norm(br - tr)
-
-    plot_w_px = max(300, int(round(max(width_top, width_bot))))
-    plot_h_px = max(300, int(round(max(height_left, height_right))))
-    pad_x = int(round(plot_w_px * pad_ratio))
-    pad_y = int(round(plot_h_px * pad_ratio))
-
-    dst_quad = np.array(
-        [
-            [pad_x, pad_y],
-            [pad_x + plot_w_px, pad_y],
-            [pad_x + plot_w_px, pad_y + plot_h_px],
-            [pad_x, pad_y + plot_h_px],
-        ],
-        dtype=np.float32,
+    """Deskew camera tilt without perspective-stretching notches and extract outer plot polygon."""
+    del pad_ratio  # Margins around rotated photo are preserved directly by _rotate_bgr_preserve
+    skew_deg = _estimate_skew_angle_deg(ink_mask, max_snap_deg=max_angle_snap_deg)
+    warped_bgr = _rotate_bgr_preserve(image_bgr, skew_deg)
+    warped_ink = (
+        normalize_paper_and_ink_mask(warped_bgr, suppress_bleed=suppress_bleed)
+        if abs(skew_deg) >= 1.0
+        else ink_mask.copy()
     )
-    canvas_w = plot_w_px + 2 * pad_x
-    canvas_h = plot_h_px + 2 * pad_y
 
-    matrix = cv2.getPerspectiveTransform(quad, dst_quad)
-    warped_bgr = cv2.warpPerspective(
-        image_bgr,
-        matrix,
-        (canvas_w, canvas_h),
-        flags=cv2.INTER_CUBIC,
-        borderValue=(255, 255, 255),
+    h, w = warped_ink.shape[:2]
+    best_contour = _find_outer_plot_contour(warped_ink)
+    if best_contour is None:
+        m_x, m_y = int(0.05 * w), int(0.05 * h)
+        px1, py1, px2, py2 = m_x, m_y, max(m_x + 1, w - m_x), max(m_y + 1, h - m_y)
+        plot_mask = np.full((py2 - py1, px2 - px1), 255, dtype=np.uint8)
+        return RectifiedSketch(
+            warped_bgr=warped_bgr,
+            warped_ink=warped_ink,
+            plot_x1=px1,
+            plot_y1=py1,
+            plot_x2=px2,
+            plot_y2=py2,
+            plot_mask=plot_mask,
+            plot_polygon_norm=None,
+            exclusion_rects_norm=[],
+        )
+
+    px1, py1, pw, ph = cv2.boundingRect(best_contour)
+    px2, py2 = px1 + pw, py1 + ph
+    plot_mask = np.zeros((ph, pw), dtype=np.uint8)
+    shifted_cnt = best_contour.copy()
+    shifted_cnt[:, 0, 0] -= px1
+    shifted_cnt[:, 0, 1] -= py1
+    cv2.drawContours(plot_mask, [shifted_cnt], -1, 255, thickness=cv2.FILLED)
+
+    has_slanted = _has_significant_diagonal_edge(
+        best_contour,
+        pw,
+        ph,
+        diag_thresh_deg=max_angle_snap_deg,
     )
-    warped_ink = normalize_paper_and_ink_mask(warped_bgr)
+    if has_slanted:
+        exclusion_rects = []
+        poly_norm = _extract_non_orthogonal_polygon(best_contour, px1, py1, pw, ph)
+        if poly_norm:
+            poly_px = np.array(
+                [[int(round(px * pw)), int(round(py * ph))] for px, py in poly_norm],
+                dtype=np.int32,
+            )
+            clean_mask = np.zeros((ph, pw), dtype=np.uint8)
+            cv2.fillPoly(clean_mask, [poly_px], 255)
+            plot_mask = clean_mask
+    else:
+        poly_norm, exclusion_rects = _extract_orthogonal_cutouts_and_polygon(
+            plot_mask,
+            min_cutout_area_ratio=min_cutout_area_ratio,
+        )
+    if exclusion_rects:
+        # Clean plot_mask inside bbox to reflect snapped orthogonal notch geometry
+        clean_mask = np.full((ph, pw), 255, dtype=np.uint8)
+        for er in exclusion_rects:
+            cx1, cy1 = int(round(er.x1 * pw)), int(round(er.y1 * ph))
+            cx2, cy2 = int(round(er.x2 * pw)), int(round(er.y2 * ph))
+            clean_mask[cy1:cy2, cx1:cx2] = 0
+        plot_mask = clean_mask
 
     return RectifiedSketch(
         warped_bgr=warped_bgr,
         warped_ink=warped_ink,
-        plot_x1=pad_x,
-        plot_y1=pad_y,
-        plot_x2=pad_x + plot_w_px,
-        plot_y2=pad_y + plot_h_px,
+        plot_x1=px1,
+        plot_y1=py1,
+        plot_x2=px2,
+        plot_y2=py2,
+        plot_mask=plot_mask,
+        plot_polygon_norm=poly_norm,
+        exclusion_rects_norm=exclusion_rects,
+        has_slanted_edge=has_slanted,
     )
 
 
@@ -288,13 +652,169 @@ def _detect_front_gate_hint(
     return None
 
 
+def _cluster_seed_tokens(
+    walls_bin: np.ndarray,
+    points: list[tuple[int, int]],
+    rw: int,
+    rh: int,
+) -> list[tuple[int, int]]:
+    """Group stacked multi-line (BED + ROOM) or same-line (Living + room) labels with no divider wall."""
+    if len(points) <= 1:
+        return list(points)
+
+    visited = [False] * len(points)
+    clusters: list[tuple[int, int]] = []
+    stack_dx = max(12, int(round(0.12 * rw)))
+    stack_dy = max(12, int(round(0.10 * rh)))
+    inline_dx = max(40, int(round(0.28 * rw)))
+    inline_dy = max(18, int(round(0.055 * rh)))
+
+    for i in range(len(points)):
+        if visited[i]:
+            continue
+        visited[i] = True
+        group = [points[i]]
+        for j in range(i + 1, len(points)):
+            if visited[j]:
+                continue
+            x1, y1 = points[i]
+            x2, y2 = points[j]
+            dx, dy = abs(x2 - x1), abs(y2 - y1)
+            is_stacked = dx <= stack_dx and dy <= stack_dy
+            is_inline = dx <= inline_dx and dy <= inline_dy
+            if is_stacked or is_inline:
+                # Sample straight segment on walls_bin to verify no wall divides these words
+                steps = max(4, int(np.hypot(x2 - x1, y2 - y1)))
+                xs = np.linspace(x1, x2, steps).astype(int)
+                ys = np.linspace(y1, y2, steps).astype(int)
+                xs = np.clip(xs, 0, rw - 1)
+                ys = np.clip(ys, 0, rh - 1)
+                if int((walls_bin[ys, xs] > 0).sum()) <= 1:
+                    visited[j] = True
+                    group.append((x2, y2))
+        clusters.append((
+            int(round(sum(p[0] for p in group) / len(group))),
+            int(round(sum(p[1] for p in group) / len(group))),
+        ))
+    return clusters
+
+
+def _point_to_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    """Shortest Euclidean distance from point (px, py) to segment [(x1, y1), (x2, y2)]."""
+    dx, dy = x2 - x1, y2 - y1
+    denom = dx * dx + dy * dy
+    if denom <= 1e-6:
+        return float(np.hypot(px - x1, py - y1))
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / denom))
+    return float(np.hypot(px - (x1 + t * dx), py - (y1 + t * dy)))
+
+
+def _project_wall_stubs_in_component(
+    walls_bin: np.ndarray,
+    roi_ink: np.ndarray,
+    comp_mask: np.ndarray,
+    seeds: list[tuple[int, int]],
+) -> np.ndarray:
+    """Project partial H/V wall stubs across open doorway gaps when separating 2+ room seeds."""
+    ys_c, xs_c = np.where(comp_mask)
+    if len(xs_c) == 0 or len(seeds) < 2:
+        return walls_bin
+
+    rh, rw = walls_bin.shape[:2]
+    x1_b = max(0, int(xs_c.min()) - 6)
+    y1_b = max(0, int(ys_c.min()) - 6)
+    x2_b = min(rw, int(xs_c.max()) + 7)
+    y2_b = min(rh, int(ys_c.max()) + 7)
+    bw, bh = max(1, x2_b - x1_b), max(1, y2_b - y1_b)
+
+    sub_ink = roi_ink[y1_b:y2_b, x1_b:x2_b]
+    min_stub = max(14, int(round(0.08 * min(bw, bh))))
+    lines = cv2.HoughLinesP(
+        sub_ink,
+        rho=1,
+        theta=np.pi / 180.0,
+        threshold=max(16, min_stub),
+        minLineLength=min_stub,
+        maxLineGap=10,
+    )
+    if lines is None or len(lines) == 0:
+        return walls_bin
+
+    updated_walls = walls_bin.copy()
+    max_proj = max(bw, bh)
+    seed_clear_px = 14.0
+
+    def _seed_group_count(w_mat: np.ndarray) -> int:
+        _, lbl = cv2.connectedComponents(cv2.bitwise_not(w_mat[y1_b:y2_b, x1_b:x2_b]), connectivity=4)
+        return len(
+            {
+                int(lbl[np.clip(py - y1_b, 0, bh - 1), np.clip(px - x1_b, 0, bw - 1)])
+                for px, py in seeds
+            }
+            - {0}
+        )
+
+    prev_groups = _seed_group_count(updated_walls)
+    sorted_segs = sorted(
+        lines[:, 0, :],
+        key=lambda s: float(np.hypot(int(s[2]) - int(s[0]), int(s[3]) - int(s[1]))),
+        reverse=True,
+    )
+
+    for seg in sorted_segs:
+        lx1, ly1 = int(seg[0]) + x1_b, int(seg[1]) + y1_b
+        lx2, ly2 = int(seg[2]) + x1_b, int(seg[3]) + y1_b
+        dx, dy = lx2 - lx1, ly2 - ly1
+        if abs(dx) >= 4 * max(1, abs(dy)):
+            sx_sign = 1 if dx >= 0 else -1
+            candidates = [((lx2, ly2), sx_sign, 0), ((lx1, ly1), -sx_sign, 0)]
+        elif abs(dy) >= 4 * max(1, abs(dx)):
+            sy_sign = 1 if dy >= 0 else -1
+            candidates = [((lx2, ly2), 0, sy_sign), ((lx1, ly1), 0, -sy_sign)]
+        else:
+            continue
+
+        for (sx, sy), ux, uy in candidates:
+            hit_pt: tuple[int, int] | None = None
+            entered_comp = False
+            for step in range(4, max_proj + 1):
+                nx, ny = sx + ux * step, sy + uy * step
+                if nx < x1_b or nx >= x2_b or ny < y1_b or ny >= y2_b:
+                    break
+                if comp_mask[ny, nx]:
+                    entered_comp = True
+                elif entered_comp and updated_walls[ny, nx] > 0:
+                    if step >= 8:
+                        hit_pt = (nx, ny)
+                    break
+                elif updated_walls[ny, nx] == 0 and not comp_mask[ny, nx]:
+                    break
+            if hit_pt is None or not entered_comp:
+                continue
+
+            hx, hy = hit_pt
+            if any(_point_to_seg_dist(px, py, sx, sy, hx, hy) < seed_clear_px for px, py in seeds):
+                continue
+
+            # Accept projection ONLY if it strictly increases separated room seed components
+            probe_walls = updated_walls.copy()
+            cv2.line(probe_walls, (sx, sy), (hx, hy), 255, thickness=3)
+            new_groups = _seed_group_count(probe_walls)
+            if new_groups > prev_groups:
+                updated_walls = probe_walls
+                prev_groups = new_groups
+
+    return updated_walls
+
+
 def _segment_rooms_from_walls(
     wall_ink_no_text: np.ndarray,
     rect: RectifiedSketch,
     inside_tokens: list[tuple[OCRToken, RoomType, str, float, int | None, int | None]],
     min_area_ratio: float,
+    seed_tokens: list[OCRToken] | None = None,
 ) -> tuple[np.ndarray, dict[int, list[int]]]:
-    """Segment closed room cells and split merged components if broken walls share >1 label."""
+    """Segment closed room cells inside irregular plot_mask and split merged open components."""
     px1, py1, px2, py2 = rect.plot_x1, rect.plot_y1, rect.plot_x2, rect.plot_y2
     roi = wall_ink_no_text[py1:py2, px1:px2].copy()
     rh, rw = roi.shape[:2]
@@ -305,35 +825,59 @@ def _segment_rooms_from_walls(
         if sp_stats[sid, cv2.CC_STAT_AREA] < 35:
             roi[sp_lbl == sid] = 0
 
-    # Reinforce slightly angled/thin walls & draw crisp outer perimeter so plot is closed
+    # Reinforce slightly angled/thin walls and seal irregular plot perimeter
     h_heal = cv2.morphologyEx(roi, cv2.MORPH_CLOSE, np.ones((3, 17), np.uint8))
     v_heal = cv2.morphologyEx(roi, cv2.MORPH_CLOSE, np.ones((17, 3), np.uint8))
     walls = cv2.bitwise_or(roi, cv2.bitwise_or(h_heal, v_heal))
     walls = cv2.morphologyEx(walls, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-    cv2.rectangle(walls, (0, 0), (rw - 1, rh - 1), 255, thickness=3)
+
+    if rect.plot_mask is not None and rect.plot_mask.shape[:2] == (rh, rw):
+        plot_mask_bin = rect.plot_mask > 0
+        # Draw outer irregular boundary wall & mask out exterior cutout space
+        cnts, _ = cv2.findContours(rect.plot_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(walls, cnts, -1, 255, thickness=3)
+        walls[~plot_mask_bin] = 255
+        effective_plot_area = float(max(1, int(plot_mask_bin.sum())))
+    else:
+        plot_mask_bin = np.ones((rh, rw), dtype=bool)
+        cv2.rectangle(walls, (0, 0), (rw - 1, rh - 1), 255, thickness=3)
+        effective_plot_area = float(max(1, rh * rw))
 
     free_space = cv2.bitwise_not(walls)
     n_comp, comp_map, comp_stats, _ = cv2.connectedComponentsWithStats(free_space, connectivity=4)
+    min_pixels = max(250, int(round(min_area_ratio * effective_plot_area)))
 
-    plot_area = float(rh * rw)
-    min_pixels = max(250, int(round(min_area_ratio * plot_area)))
-
-    # Map each token index to its containing connected component
-    comp_to_tokens: dict[int, list[int]] = {}
-    for tidx, (tok, *_rest) in enumerate(inside_tokens):
-        lx = int(np.clip(round(tok.cx - px1), 0, rw - 1))
-        ly = int(np.clip(round(tok.cy - py1), 0, rh - 1))
-        cid = int(comp_map[ly, lx])
-        if cid == 0 or comp_stats[cid, cv2.CC_STAT_AREA] < min_pixels:
-            # Search tiny neighborhood if centroid fell directly on a drawn line
+    def _find_comp_id(cx_abs: float, cy_abs: float) -> int:
+        lx = int(np.clip(round(cx_abs - px1), 0, rw - 1))
+        ly = int(np.clip(round(cy_abs - py1), 0, rh - 1))
+        cid_val = int(comp_map[ly, lx])
+        if cid_val == 0 or comp_stats[cid_val, cv2.CC_STAT_AREA] < min_pixels:
             patch = comp_map[max(0, ly - 10) : min(rh, ly + 11), max(0, lx - 10) : min(rw, lx + 11)]
             vals, counts = np.unique(patch[patch > 0], return_counts=True)
-            valid = [(int(v), int(c)) for v, c in zip(vals, counts) if comp_stats[int(v), cv2.CC_STAT_AREA] >= min_pixels]
-            cid = max(valid, key=lambda x: x[1])[0] if valid else 0
+            valid = [
+                (int(v), int(c))
+                for v, c in zip(vals, counts)
+                if comp_stats[int(v), cv2.CC_STAT_AREA] >= min_pixels
+            ]
+            cid_val = max(valid, key=lambda x: x[1])[0] if valid else 0
+        return cid_val
+
+    # Map matched room tokens AND all raw inside OCR seeds to connected components
+    comp_to_tokens: dict[int, list[int]] = {}
+    for tidx, (tok, *_rest) in enumerate(inside_tokens):
+        cid = _find_comp_id(tok.cx, tok.cy)
         if cid > 0:
             comp_to_tokens.setdefault(cid, []).append(tidx)
 
-    # Split any component claimed by 2+ labels using seeded watershed
+    comp_to_raw_pts: dict[int, list[tuple[int, int]]] = {}
+    for stok in (seed_tokens or []):
+        cid = _find_comp_id(stok.cx, stok.cy)
+        if cid > 0:
+            lx = int(np.clip(round(stok.cx - px1), 1, rw - 2))
+            ly = int(np.clip(round(stok.cy - py1), 1, rh - 2))
+            comp_to_raw_pts.setdefault(cid, []).append((lx, ly))
+
+    # Split any component claimed by 2+ clustered room labels using seeded watershed
     final_map = np.zeros((rh, rw), dtype=np.int32)
     next_id = 1
     region_to_tokens: dict[int, list[int]] = {}
@@ -342,31 +886,101 @@ def _segment_rooms_from_walls(
         if comp_stats[cid, cv2.CC_STAT_AREA] < min_pixels:
             continue
         tidxs = comp_to_tokens.get(cid, [])
-        if len(tidxs) <= 1:
-            final_map[comp_map == cid] = next_id
+        raw_pts = comp_to_raw_pts.get(cid, [])
+        # Combine matched token positions & unmatched OCR centroids
+        all_pts = raw_pts if raw_pts else [
+            (
+                int(np.clip(round(inside_tokens[idx][0].cx - px1), 1, rw - 2)),
+                int(np.clip(round(inside_tokens[idx][0].cy - py1), 1, rh - 2)),
+            )
+            for idx in tidxs
+        ]
+        clustered_seeds = _cluster_seed_tokens(walls, all_pts, rw, rh)
+        if len(clustered_seeds) <= 1 and len(tidxs) <= 1:
+            final_map[(comp_map == cid) & plot_mask_bin] = next_id
             region_to_tokens[next_id] = list(tidxs)
             next_id += 1
             continue
 
-        # Multi-label merged component -> watershed split
-        markers = np.zeros((rh, rw), dtype=np.int32)
-        markers[comp_map != cid] = 1  # background barrier
-        seed_to_tok: dict[int, int] = {}
-        for offset, tidx in enumerate(tidxs):
-            seed_val = offset + 2
-            tok = inside_tokens[tidx][0]
-            lx = int(np.clip(round(tok.cx - px1), 1, rw - 2))
-            ly = int(np.clip(round(tok.cy - py1), 1, rh - 2))
-            cv2.circle(markers, (lx, ly), 6, seed_val, -1)
-            seed_to_tok[seed_val] = tidx
+        # Multi-label merged component -> try geometric wall-stub projection first, then watershed split
+        seeds_to_use = clustered_seeds if len(clustered_seeds) >= len(tidxs) else [
+            (
+                int(np.clip(round(inside_tokens[idx][0].cx - px1), 1, rw - 2)),
+                int(np.clip(round(inside_tokens[idx][0].cy - py1), 1, rh - 2)),
+            )
+            for idx in tidxs
+        ]
+        cid_mask = (comp_map == cid) & plot_mask_bin
+        projected_walls = _project_wall_stubs_in_component(walls, roi, cid_mask, seeds_to_use)
+        if not np.array_equal(projected_walls, walls):
+            sub_free = ((projected_walls == 0) & cid_mask).astype(np.uint8)
+            n_sub, sub_map, sub_stats, _ = cv2.connectedComponentsWithStats(sub_free, connectivity=4)
+            for scid in range(1, n_sub):
+                if sub_stats[scid, cv2.CC_STAT_AREA] < max(150, min_pixels // 2):
+                    continue
+                sub_seeds = [s for s in seeds_to_use if sub_map[s[1], s[0]] == scid]
+                if len(sub_seeds) <= 1:
+                    final_map[sub_map == scid] = next_id
+                    matched_here = [
+                        tidx
+                        for tidx in tidxs
+                        if sub_map[
+                            int(np.clip(round(inside_tokens[tidx][0].cy - py1), 0, rh - 1)),
+                            int(np.clip(round(inside_tokens[tidx][0].cx - px1), 0, rw - 1)),
+                        ] == scid
+                    ]
+                    region_to_tokens[next_id] = matched_here
+                    next_id += 1
+                else:
+                    sub_markers = np.zeros((rh, rw), dtype=np.int32)
+                    sub_markers[sub_map != scid] = 1
+                    sub_coords: dict[int, tuple[int, int]] = {}
+                    for off, (sx, sy) in enumerate(sub_seeds):
+                        s_val = off + 2
+                        cv2.circle(sub_markers, (sx, sy), 6, s_val, -1)
+                        sub_coords[s_val] = (sx, sy)
+                    ws_guide = cv2.GaussianBlur(cv2.bitwise_or(roi, cv2.Canny(projected_walls, 50, 150)), (3, 3), 0)
+                    cv2.watershed(cv2.cvtColor(ws_guide, cv2.COLOR_GRAY2BGR), sub_markers)
+                    for s_val in sub_coords:
+                        sm = (sub_markers == s_val) & (sub_map == scid) & plot_mask_bin
+                        if int(sm.sum()) >= max(150, min_pixels // 2):
+                            final_map[sm] = next_id
+                            region_to_tokens[next_id] = [
+                                tidx
+                                for tidx in tidxs
+                                if sub_markers[
+                                    int(np.clip(round(inside_tokens[tidx][0].cy - py1), 0, rh - 1)),
+                                    int(np.clip(round(inside_tokens[tidx][0].cx - px1), 0, rw - 1)),
+                                ] == s_val
+                            ]
+                            next_id += 1
+            continue
 
-        ws_input = cv2.cvtColor(roi, cv2.COLOR_GRAY2BGR)
+        markers = np.zeros((rh, rw), dtype=np.int32)
+        markers[comp_map != cid] = 1
+        seed_coords: dict[int, tuple[int, int]] = {}
+        for offset, (sx, sy) in enumerate(seeds_to_use):
+            seed_val = offset + 2
+            cv2.circle(markers, (sx, sy), 6, seed_val, -1)
+            seed_coords[seed_val] = (sx, sy)
+
+        # Feed gradient of healed walls + original ink so partial wall stubs strongly guide dams
+        ws_guide = cv2.GaussianBlur(cv2.bitwise_or(roi, cv2.Canny(walls, 50, 150)), (3, 3), 0)
+        ws_input = cv2.cvtColor(ws_guide, cv2.COLOR_GRAY2BGR)
         cv2.watershed(ws_input, markers)
-        for seed_val, tidx in seed_to_tok.items():
-            sub_mask = (markers == seed_val) & (comp_map == cid)
-            if int(sub_mask.sum()) >= min_pixels // 2:
+
+        for seed_val in seed_coords:
+            sub_mask = (markers == seed_val) & (comp_map == cid) & plot_mask_bin
+            if int(sub_mask.sum()) >= max(150, min_pixels // 2):
                 final_map[sub_mask] = next_id
-                region_to_tokens[next_id] = [tidx]
+                matched_here: list[int] = []
+                for tidx in tidxs:
+                    tok = inside_tokens[tidx][0]
+                    tx = int(np.clip(round(tok.cx - px1), 0, rw - 1))
+                    ty = int(np.clip(round(tok.cy - py1), 0, rh - 1))
+                    if markers[ty, tx] == seed_val or sub_mask[ty, tx]:
+                        matched_here.append(tidx)
+                region_to_tokens[next_id] = matched_here
                 next_id += 1
 
     return final_map, region_to_tokens
@@ -419,10 +1033,10 @@ def _render_debug_overlay(
     plot_text: str,
     front_edge: str,
 ) -> bytes:
-    """Create a diagnostic PNG showing detected plot boundary, room masks, and OCR labels."""
+    """Create a diagnostic PNG showing multi-vertex plot polygon, cutouts, room masks, and labels."""
     vis = rect.warped_bgr.copy()
     px1, py1, px2, py2 = rect.plot_x1, rect.plot_y1, rect.plot_x2, rect.plot_y2
-    rw, rh = px2 - px1, py2 - py1
+    rw, rh = max(1, px2 - px1), max(1, py2 - py1)
 
     palette = [
         (255, 190, 120),
@@ -433,22 +1047,57 @@ def _render_debug_overlay(
         (230, 210, 160),
     ]
     overlay = vis.copy()
-    # Un-rotate region_map only for drawing directly onto warped_bgr
     roi = overlay[py1:py2, px1:px2]
     unique_rids = [int(v) for v in np.unique(region_map) if v > 0]
     for idx, rid_val in enumerate(unique_rids):
         color = palette[idx % len(palette)]
         roi[region_map == rid_val] = color
-    vis = cv2.addWeighted(overlay, 0.35, vis, 0.65, 0)
-    cv2.rectangle(vis, (px1, py1), (px2, py2), (0, 140, 0), 3)
 
-    # Draw canonical room hint labels mapped back onto canonical preview corner info
+    # Highlight empty exterior cutouts cleanly in soft crimson tint
+    for er in rect.exclusion_rects_norm:
+        ex1 = int(round(er.x1 * rw))
+        ey1 = int(round(er.y1 * rh))
+        ex2 = int(round(er.x2 * rw))
+        ey2 = int(round(er.y2 * rh))
+        roi[ey1:ey2, ex1:ex2] = (170, 170, 255)
+
+    vis = cv2.addWeighted(overlay, 0.35, vis, 0.65, 0)
+
+    # Draw crisp dashed/solid cutout boundaries with text tag
+    for er in rect.exclusion_rects_norm:
+        cx1 = px1 + int(round(er.x1 * rw))
+        cy1 = py1 + int(round(er.y1 * rh))
+        cx2 = px1 + int(round(er.x2 * rw))
+        cy2 = py1 + int(round(er.y2 * rh))
+        cv2.rectangle(vis, (cx1, cy1), (cx2, cy2), (40, 40, 200), 2)
+        cv2.putText(
+            vis,
+            "CUTOUT",
+            (cx1 + 8, min(cy2 - 8, cy1 + 24)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (30, 30, 180),
+            2,
+        )
+
+    # Draw multi-vertex green outer boundary polygon (or rectangle when regular)
+    if rect.plot_polygon_norm and len(rect.plot_polygon_norm) >= 3:
+        poly_pts = np.array(
+            [[px1 + int(round(px * rw)), py1 + int(round(py * rh))] for px, py in rect.plot_polygon_norm],
+            dtype=np.int32,
+        ).reshape((-1, 1, 2))
+        cv2.polylines(vis, [poly_pts], isClosed=True, color=(0, 140, 0), thickness=3)
+        shape_tag = "SLANTED" if (rect.has_slanted_edge and not rect.exclusion_rects_norm) else "IRREGULAR"
+    else:
+        cv2.rectangle(vis, (px1, py1), (px2, py2), (0, 140, 0), 3)
+        shape_tag = "RECT"
+
     cv2.putText(
         vis,
-        f"PLOT: {plot_text} | FRONT: {front_edge.upper()} | ROOMS: {len(hints)}",
+        f"PLOT: {plot_text} ({shape_tag}) | FRONT: {front_edge.upper()} | ROOMS: {len(hints)}",
         (px1, max(24, py1 - 12)),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
+        0.6,
         (180, 30, 30),
         2,
     )
@@ -510,8 +1159,15 @@ def extract_sketch_draft(
     sk_cfg = active_catalog.sketch_config
 
     raw_bgr = load_and_orient_image(image_source, max_dim=sk_cfg.working_max_dim_px)
-    raw_ink = normalize_paper_and_ink_mask(raw_bgr)
-    rect = detect_outer_plot_and_rectify(raw_bgr, raw_ink, pad_ratio=sk_cfg.margin_pad_ratio)
+    raw_ink = normalize_paper_and_ink_mask(raw_bgr, suppress_bleed=sk_cfg.bleed_suppress_enabled)
+    rect = detect_outer_plot_and_rectify(
+        raw_bgr,
+        raw_ink,
+        pad_ratio=sk_cfg.margin_pad_ratio,
+        max_angle_snap_deg=sk_cfg.orthogonal_angle_snap_deg,
+        min_cutout_area_ratio=sk_cfg.min_cutout_area_ratio,
+        suppress_bleed=sk_cfg.bleed_suppress_enabled,
+    )
 
     ocr = SketchOCR(catalog=active_catalog)
     tokens = ocr.recognize_image(rect.warped_bgr)
@@ -522,6 +1178,7 @@ def extract_sketch_draft(
 
     outside_tokens: list[OCRToken] = []
     inside_room_tokens: list[tuple[OCRToken, RoomType, str, float, int | None, int | None]] = []
+    inside_raw_tokens: list[OCRToken] = []
     warnings: list[str] = list(ocr.diagnostics.get("warnings", []))
 
     detected_plot_text: str | None = None
@@ -531,7 +1188,13 @@ def extract_sketch_draft(
     found_front_label = front_edge_override in ("top", "bottom", "left", "right")
 
     for tok in tokens:
-        in_plot = (px1 - tol) <= tok.cx <= (px2 + tol) and (py1 - tol) <= tok.cy <= (py2 + tol)
+        in_bbox = (px1 - tol) <= tok.cx <= (px2 + tol) and (py1 - tol) <= tok.cy <= (py2 + tol)
+        in_plot = in_bbox
+        if in_bbox and rect.plot_mask is not None:
+            lx = int(np.clip(round(tok.cx - px1), 0, rw - 1))
+            ly = int(np.clip(round(tok.cy - py1), 0, rh - 1))
+            in_plot = bool(rect.plot_mask[ly, lx] > 0)
+
         if not in_plot:
             outside_tokens.append(tok)
             if detected_plot_text is None:
@@ -541,7 +1204,6 @@ def extract_sketch_draft(
             side = parse_side_token(tok.raw_text)
             if side == "FRONT" and not found_front_label:
                 found_front_label = True
-                # Determine which plot edge this label sits nearest
                 dists = {
                     "top": abs(tok.cy - py1),
                     "bottom": abs(tok.cy - py2),
@@ -551,23 +1213,39 @@ def extract_sketch_draft(
                 detected_front_edge = min(dists, key=dists.get)  # type: ignore[arg-type]
             continue
 
-        # Inside plot: check if stray plot dimension or room label
+        # Inside actual plot polygon: check plot dim, side token, or room label
+        dim_cand = parse_plot_dim_token(tok.raw_text)
+        if dim_cand and detected_plot_text is None:
+            detected_plot_text = dim_cand
+            continue
+        if parse_side_token(tok.raw_text) is not None:
+            continue
+
+        # Only accept strong dark-ink alphabetic tokens as watershed room seeds (reject pale bleed-through)
+        txt_s = tok.raw_text.strip()
+        n_alpha = sum(1 for c in txt_s if c.isalpha())
+        n_digit = sum(1 for c in txt_s if c.isdigit())
+        tx1_i = max(0, int(tok.x1))
+        ty1_i = max(0, int(tok.y1))
+        tx2_i = min(rect.warped_ink.shape[1], int(tok.x2))
+        ty2_i = min(rect.warped_ink.shape[0], int(tok.y2))
+        box_ink = rect.warped_ink[ty1_i:ty2_i, tx1_i:tx2_i]
+        ink_ratio = float((box_ink > 0).sum()) / float(max(1, box_ink.size))
+
         room_cls = classify_room_token(tok.raw_text, active_catalog)
         if room_cls is not None:
             rtype, label, fuzzy_score, tw, tl = room_cls
             eff_conf = round(min(1.0, (tok.confidence * 0.6 + (fuzzy_score / 100.0) * 0.4)), 3)
             inside_room_tokens.append((tok, rtype, label, eff_conf, tw, tl))
-        else:
-            dim_cand = parse_plot_dim_token(tok.raw_text)
-            if dim_cand and detected_plot_text is None:
-                detected_plot_text = dim_cand
+            inside_raw_tokens.append(tok)
+        elif tok.confidence >= 0.60 and n_alpha >= 3 and n_digit == 0 and ink_ratio >= 0.03:
+            inside_raw_tokens.append(tok)
 
     if plot_override:
         final_plot_text = plot_override.strip()
     elif detected_plot_text:
         final_plot_text = detected_plot_text
     else:
-        # Estimate rough 5-ft rounded dimensions from plot aspect ratio if no plot dims written
         est_w = 30
         est_l = max(20, int(round((est_w * (rh / float(rw))) / 5.0) * 5))
         final_plot_text = f"{est_w}x{est_l}"
@@ -575,13 +1253,14 @@ def extract_sketch_draft(
             f"Could not detect plot dimensions on sketch; estimated '{final_plot_text}' from aspect ratio."
         )
 
-    # Erase text safely and segment closed rooms
+    # Erase text safely and segment closed rooms in native orientation
     cleaned_ink = _erase_text_preserve_walls(rect.warped_ink, tokens)
     raw_region_map, region_to_tokens = _segment_rooms_from_walls(
         cleaned_ink,
         rect,
         inside_room_tokens,
         min_area_ratio=sk_cfg.min_room_area_ratio,
+        seed_tokens=inside_raw_tokens,
     )
 
     if not found_front_label:
@@ -594,69 +1273,59 @@ def extract_sketch_draft(
             active_catalog,
         )
 
-    gate_raw_x = _detect_front_gate_hint(cleaned_ink, rect, detected_front_edge)
+    gate_pos = _detect_front_gate_hint(cleaned_ink, rect, detected_front_edge)
 
-    # Rotate region map, plot BGR crop & gate coordinate so FRONT always maps to bottom
-    canon_map = _rotate_label_map(raw_region_map, detected_front_edge)
-    canon_bgr = _rotate_label_map(rect.warped_bgr[py1:py2, px1:px2], detected_front_edge)
-    canon_h, canon_w = canon_map.shape[:2]
+    # Preserve native sketch orientation across all 3 views (NO rotation)
+    work_map = raw_region_map
+    work_bgr = rect.warped_bgr[py1:py2, px1:px2]
+    work_h, work_w = work_map.shape[:2]
 
-    canon_gate_x: float | None = None
-    if gate_raw_x is not None:
-        if detected_front_edge == "bottom":
-            canon_gate_x = gate_raw_x
-        elif detected_front_edge == "top":
-            canon_gate_x = 1.0 - gate_raw_x
-        elif detected_front_edge == "left":
-            canon_gate_x = gate_raw_x
-        elif detected_front_edge == "right":
-            canon_gate_x = 1.0 - gate_raw_x
-
-    # Build SketchRoomHints from segmented regions
     raw_entries: list[tuple[int, RoomType, str, str, str, float, int | None, int | None, float, float, float, float, list[SketchNormRect]]] = []
-    unique_rids = [int(v) for v in np.unique(canon_map) if v > 0]
+    unique_rids = [int(v) for v in np.unique(work_map) if v > 0]
 
     for reg_id in unique_rids:
-        mask = canon_map == reg_id
+        mask = work_map == reg_id
         ys, xs = np.where(mask)
         if len(xs) == 0:
             continue
         x1_px, x2_px = int(xs.min()), int(xs.max()) + 1
         y1_px, y2_px = int(ys.min()), int(ys.max()) + 1
-        nx1 = round(float(x1_px) / canon_w, 4)
-        ny1 = round(float(y1_px) / canon_h, 4)
-        nx2 = round(float(x2_px) / canon_w, 4)
-        ny2 = round(float(y2_px) / canon_h, 4)
+        nx1 = round(float(x1_px) / work_w, 4)
+        ny1 = round(float(y1_px) / work_h, 4)
+        nx2 = round(float(x2_px) / work_w, 4)
+        ny2 = round(float(y2_px) / work_h, 4)
 
         bbox_area = max(1, (x2_px - x1_px) * (y2_px - y1_px))
         area_ratio = float(len(xs)) / float(bbox_area)
         norm_rects = (
-            _decompose_l_shape_norm(mask, canon_w, canon_h)
+            _decompose_l_shape_norm(mask, work_w, work_h)
             if area_ratio < sk_cfg.l_shape_area_ratio_threshold
             else [SketchNormRect(x1=nx1, y1=ny1, x2=nx2, y2=ny2)]
         )
 
         tidxs = region_to_tokens.get(reg_id, [])
         if tidxs:
-            # Pick highest-confidence token inside region
             best_tidx = max(tidxs, key=lambda idx: inside_room_tokens[idx][3])
             tok, rtype, label, conf, tw, tl = inside_room_tokens[best_tidx]
             ocr_txt = tok.raw_text
             ocr_eng = tok.engine
         else:
-            area_frac = float(len(xs)) / float(canon_w * canon_h)
+            eff_plot_area = float(max(1, int((rect.plot_mask > 0).sum()))) if rect.plot_mask is not None else float(max(1, work_w * work_h))
+            area_frac = float(len(xs)) / eff_plot_area
             if area_frac < 0.03:
                 continue
-            # Targeted fallback OCR on the isolated room interior (rescues rotated/cursive words)
             inset = 6
-            cy1, cy2 = min(canon_h, y1_px + inset), max(0, y2_px - inset)
-            cx1, cx2 = min(canon_w, x1_px + inset), max(0, x2_px - inset)
-            room_crop = canon_bgr[cy1:cy2, cx1:cx2] if (cy2 > cy1 + 16 and cx2 > cx1 + 16) else canon_bgr[y1_px:y2_px, x1_px:x2_px]
+            cy1, cy2 = min(work_h, y1_px + inset), max(0, y2_px - inset)
+            cx1, cx2 = min(work_w, x1_px + inset), max(0, x2_px - inset)
+            room_crop = work_bgr[cy1:cy2, cx1:cx2] if (cy2 > cy1 + 16 and cx2 > cx1 + 16) else work_bgr[y1_px:y2_px, x1_px:x2_px]
             rescued = ocr.recognize_room_crop(room_crop)
             if rescued is not None:
                 ocr_txt, rtype, label, conf, tw, tl = rescued
                 ocr_eng = "paddle"
             else:
+                # Reject unlabeled skewed outer-wall margin wedges (e.g. tilted pen line gaps)
+                if area_frac < 0.045 or area_ratio < 0.50 or min(nx2 - nx1, ny2 - ny1) < 0.09:
+                    continue
                 rtype = RoomType.LOBBY
                 label = "UNLABELED (CHECK)"
                 conf = 0.25
@@ -679,6 +1348,10 @@ def extract_sketch_draft(
     seen_type: dict[str, int] = {}
     hints: list[SketchRoomHint] = []
     reg_to_room_id: dict[int, str] = {}
+    edge_to_side = {
+        plot_side_to_canvas_edge(s, detected_front_edge): s
+        for s in (PlotSide.FRONT, PlotSide.REAR, PlotSide.LEFT, PlotSide.RIGHT)
+    }
 
     for reg_id, rtype, label, ocr_txt, ocr_eng, conf, tw, tl, nx1, ny1, nx2, ny2, norm_rects in raw_entries:
         tval = rtype.value
@@ -688,13 +1361,13 @@ def extract_sketch_draft(
 
         touches_sides: list[PlotSide] = []
         if nx1 <= 0.05:
-            touches_sides.append(PlotSide.LEFT)
+            touches_sides.append(edge_to_side["left"])
         if nx2 >= 0.95:
-            touches_sides.append(PlotSide.RIGHT)
+            touches_sides.append(edge_to_side["right"])
         if ny1 <= 0.05:
-            touches_sides.append(PlotSide.REAR)
+            touches_sides.append(edge_to_side["top"])
         if ny2 >= 0.95:
-            touches_sides.append(PlotSide.FRONT)
+            touches_sides.append(edge_to_side["bottom"])
 
         hints.append(
             SketchRoomHint(
@@ -715,26 +1388,24 @@ def extract_sketch_draft(
             )
         )
 
-    # Extract pairwise relative spatial orders and touching adjacencies on canonical masks
     spatial_orders = compute_spatial_orders(hints)
     touching_pairs: list[SketchTouchingPair] = []
 
-    dilate_px = max(10, int(round(min(canon_w, canon_h) * 0.018)))
+    dilate_px = max(10, int(round(min(work_w, work_h) * 0.018)))
     dilate_kernel = np.ones((dilate_px * 2 + 1, dilate_px * 2 + 1), np.uint8)
     dilated_masks: dict[str, np.ndarray] = {}
     for reg_id, rid in reg_to_room_id.items():
-        m_u8 = ((canon_map == reg_id).astype(np.uint8)) * 255
+        m_u8 = ((work_map == reg_id).astype(np.uint8)) * 255
         dilated_masks[rid] = cv2.dilate(m_u8, dilate_kernel) > 0
 
     for i in range(len(hints)):
         for j in range(i + 1, len(hints)):
             ha, hb = hints[i], hints[j]
-            # Touching adjacency via dilated mask overlap
             inter = dilated_masks[ha.id] & dilated_masks[hb.id]
             if int(inter.sum()) > 0:
                 ys_i, xs_i = np.where(inter)
-                span_x = float(xs_i.max() - xs_i.min()) / canon_w
-                span_y = float(ys_i.max() - ys_i.min()) / canon_h
+                span_x = float(xs_i.max() - xs_i.min()) / work_w
+                span_y = float(ys_i.max() - ys_i.min()) / work_h
                 contact = max(span_x, span_y)
                 axis: Literal["horizontal", "vertical"] = "horizontal" if span_x >= span_y else "vertical"
                 if contact >= sk_cfg.min_wall_contact_ratio:
@@ -760,11 +1431,22 @@ def extract_sketch_draft(
         detected_front_edge,
     )
 
+    if rect.exclusion_rects_norm:
+        shape_kind: Literal["rectangle", "orthogonal_polygon", "non_orthogonal"] = "orthogonal_polygon"
+    elif rect.has_slanted_edge:
+        shape_kind = "non_orthogonal"
+    else:
+        shape_kind = "rectangle"
     draft = SketchDraft(
         plot_text=final_plot_text,
         open_sides=open_sides,
         front_edge_detected=detected_front_edge,
-        gate_hint_x=canon_gate_x,
+        front_edge=detected_front_edge,
+        plot_shape_kind=shape_kind,
+        plot_polygon_norm=rect.plot_polygon_norm,
+        exclusion_rects_norm=list(rect.exclusion_rects_norm),
+        gate_hint_x=gate_pos if detected_front_edge in ("top", "bottom") else None,
+        gate_hint_pos=gate_pos,
         rooms=hints,
         spatial_orders=spatial_orders,
         touching_pairs=touching_pairs,
