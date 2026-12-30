@@ -3094,6 +3094,13 @@ class DXFRenderer:
         for w in geom.walls:
             if not w.is_dashed:
                 continue
+            if w.orientation == "angled" and w.p1 is not None and w.p2 is not None:
+                msp.add_line(
+                    _pt(units_to_inches(w.p1[0]), units_to_inches(w.p1[1])),
+                    _pt(units_to_inches(w.p2[0]), units_to_inches(w.p2[1])),
+                    dxfattribs={"layer": "WALLS"},
+                )
+                continue
             x1, y1 = units_to_inches(w.x1), units_to_inches(w.y1)
             x2, y2 = units_to_inches(w.x2), units_to_inches(w.y2)
             if w.orientation == "horizontal":

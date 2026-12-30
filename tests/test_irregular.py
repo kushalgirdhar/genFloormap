@@ -362,6 +362,28 @@ class TestPhaseAIrregularPlots(unittest.TestCase):
                 self.assertIn(fmt, exported)
                 self.assertGreater(exported[fmt].stat().st_size, 0)
 
+        # Verify DXFRenderer exports dashed angled threshold lines cleanly
+        from src.core.cad_render import DXFRenderer
+        from src.core.models import WallKind, WallSegment
+        res.artifacts.model.walls.append(
+            WallSegment(
+                id="W_DASH_ANG",
+                kind=WallKind.OPEN_THRESHOLD,
+                orientation="angled",
+                x1=0,
+                y1=0,
+                x2=100,
+                y2=50,
+                p1=(0.0, 50.0),
+                p2=(100.0, 0.0),
+                thickness=4,
+                room_ids=["lobby"],
+                is_dashed=True,
+            )
+        )
+        dxf_doc = DXFRenderer().build_document(res.artifacts, symbols=res.symbols)
+        self.assertTrue(any(e.dxftype() == "LINE" for e in dxf_doc.modelspace()))
+
 
 if __name__ == "__main__":
     unittest.main()

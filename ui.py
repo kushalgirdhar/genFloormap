@@ -322,56 +322,96 @@ _STUDIO_HTML = """<!doctype html>
       height: 100vh;
       overflow: hidden;
       display: grid;
-      grid-template-columns: clamp(460px, 34vw, 560px) 1fr;
+      grid-template-columns: clamp(350px, 26vw, 420px) 1fr;
     }
     /* Left Studio Dock */
     .dock {
-      background: var(--dock-bg);
+      background: linear-gradient(180deg, #0b1324 0%, #0f172a 100%);
       color: var(--dock-text);
-      border-right: 1px solid var(--dock-border);
+      border-right: 1px solid rgba(148, 163, 184, 0.16);
       display: flex;
       flex-direction: column;
       height: 100vh;
       overflow-y: auto;
-      padding: 18px;
-      gap: 14px;
+      scrollbar-width: thin;
+      scrollbar-color: #334155 transparent;
+      padding: 16px;
+      gap: 12px;
     }
     .brand {
       display: flex;
       align-items: center;
       justify-content: space-between;
       padding-bottom: 10px;
-      border-bottom: 1px solid var(--dock-border);
+      border-bottom: 1px solid rgba(148, 163, 184, 0.16);
     }
     .brand h1 {
       margin: 0;
-      font-size: 17px;
+      font-size: 16.5px;
       font-weight: 700;
       letter-spacing: -0.02em;
     }
     .brand span {
       font-size: 11px;
-      padding: 3px 8px;
+      padding: 3px 9px;
       border-radius: 999px;
-      background: rgba(56, 189, 248, 0.15);
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.25);
       color: var(--accent);
       font-weight: 600;
     }
     .section {
-      background: var(--dock-card);
-      border: 1px solid var(--dock-border);
-      border-radius: 10px;
-      padding: 12px;
+      background: rgba(30, 41, 59, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 12px;
+      padding: 13px;
       display: flex;
       flex-direction: column;
-      gap: 9px;
+      gap: 10px;
+      box-shadow: 0 4px 16px rgba(2, 6, 23, 0.22);
+    }
+    .sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
     .sec-title {
       font-size: 11px;
       font-weight: 700;
       text-transform: uppercase;
       letter-spacing: 0.06em;
-      color: var(--dock-muted);
+      color: #93c5fd;
+    }
+    .draft-meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .meta-chip {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      color: #e2e8f0;
+    }
+    .meta-chip.accent {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.32);
+      color: #7dd3fc;
+    }
+    .dock-grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      align-items: end;
+    }
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
     }
     label { font-size: 12px; color: #cbd5e1; font-weight: 500; }
     input[type="text"], textarea {
@@ -516,25 +556,10 @@ _STUDIO_HTML = """<!doctype html>
       color: var(--dock-text);
       border: 1px solid var(--dock-border);
       border-radius: 7px;
-      padding: 6px 8px;
+      padding: 7px 9px;
       font-size: 12px;
     }
-    .draft-preview {
-      width: 100%;
-      max-height: 340px;
-      object-fit: contain;
-      background: #0f172a;
-      border-radius: 6px;
-      border: 1px solid var(--dock-border);
-      display: none;
-      cursor: zoom-in;
-    }
-    .draft-preview-hint {
-      font-size: 11px;
-      color: var(--dock-muted);
-      text-align: center;
-      display: none;
-    }
+    select:focus, input[type="file"]:focus { border-color: var(--accent); outline: none; }
     .sketch-lightbox {
       position: fixed;
       inset: 0;
@@ -570,17 +595,39 @@ _STUDIO_HTML = """<!doctype html>
       cursor: pointer;
     }
     .lightbox-close:hover { background: #334155; }
-    .draft-rooms { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow-y: auto; }
+    .draft-rooms {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 340px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
     .draft-row {
       display: grid;
-      grid-template-columns: 1fr 135px 28px;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr) 28px;
       gap: 6px;
       align-items: center;
       font-size: 11.5px;
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid rgba(51, 65, 85, 0.7);
+      border-radius: 8px;
+      padding: 5px;
+    }
+    .draft-row select, .draft-row input[type="text"] {
+      padding: 6px 7px;
+      font-size: 12px;
     }
     .draft-row button {
-      background: #7f1d1d; color: #fecaca; border: none; border-radius: 4px; height: 28px; cursor: pointer;
+      background: rgba(127, 29, 29, 0.85);
+      color: #fecaca;
+      border: 1px solid rgba(248, 113, 113, 0.25);
+      border-radius: 6px;
+      height: 30px;
+      cursor: pointer;
+      font-weight: 700;
     }
+    .draft-row button:hover { background: #991b1b; color: #fff; }
     .history-list { display: flex; flex-direction: column; gap: 5px; }
     .hist-item {
       background: #0f172a;
@@ -828,23 +875,38 @@ _STUDIO_HTML = """<!doctype html>
       </div>
 
       <div class="section" id="draftReviewSec" style="display:none;">
-        <div class="sec-title">2. Review Detected Rooms</div>
-        <img id="sketchOverlayImg" class="draft-preview" alt="Sketch Detection Overlay" title="Click to enlarge" onclick="openSketchLightbox()" />
-        <div id="sketchOverlayHint" class="draft-preview-hint">Click image to zoom</div>
-        <label for="draftPlotInput">Detected Plot Size (W × L)</label>
-        <div style="display:flex; gap:6px; align-items:center;">
-          <input id="draftPlotInput" type="text" style="flex:1;" />
-          <button type="button" class="chip-btn" onclick="swapDraftPlotDims()" title="Manually swap Width and Length">Swap W↔L</button>
+        <div class="sec-head">
+          <div class="sec-title">2. Review Detected Rooms</div>
+          <span class="meta-chip accent" id="draftRoomsCountChip">0 Rooms</span>
         </div>
-        <label for="draftFrontSel">Front Edge on Plot (Native Orientation)</label>
-        <select id="draftFrontSel">
-          <option value="auto" selected>Auto-detect from Sketch</option>
-          <option value="bottom">Bottom edge is Front</option>
-          <option value="top">Top edge is Front</option>
-          <option value="left">Left edge is Front</option>
-          <option value="right">Right edge is Front</option>
-        </select>
+        <div class="draft-meta-row">
+          <span class="meta-chip" id="draftShapeChip">Shape: Rectangle</span>
+          <span class="meta-chip" id="draftFrontChip">Front: Bottom</span>
+        </div>
+        <div class="dock-grid-2">
+          <div class="field-group">
+            <label for="draftPlotInput">Plot Size (W × L)</label>
+            <div style="display:flex; gap:5px; align-items:center;">
+              <input id="draftPlotInput" type="text" style="flex:1; min-width:0;" />
+              <button type="button" class="chip-btn" onclick="swapDraftPlotDims()" title="Manually swap Width and Length" style="padding:7px 8px; white-space:nowrap;">W↔L</button>
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="draftFrontSel">Front Edge</label>
+            <select id="draftFrontSel">
+              <option value="auto" selected>Auto-detect</option>
+              <option value="bottom">Bottom</option>
+              <option value="top">Top</option>
+              <option value="left">Left</option>
+              <option value="right">Right</option>
+            </select>
+          </div>
+        </div>
         <div class="draft-rooms" id="draftRoomsList"></div>
+        <label class="toggle-row" style="padding: 4px 2px;">
+          <span>Show Plot Dimensions on CAD</span>
+          <input id="sketchShowOuterDims" type="checkbox" onchange="onOuterDimsToggle(this.checked)" />
+        </label>
         <button id="sketchGenBtn" class="gen-btn" onclick="generateFromSketch()">Generate CAD Plan</button>
       </div>
     </div>
@@ -895,7 +957,7 @@ _STUDIO_HTML = """<!doctype html>
         </label>
         <label class="toggle-row">
           <span>Show Outer Plot Dimensions</span>
-          <input id="showOuterDims" type="checkbox" />
+          <input id="showOuterDims" type="checkbox" onchange="onOuterDimsToggle(this.checked)" />
         </label>
       </div>
     </div>
@@ -1154,6 +1216,7 @@ _STUDIO_HTML = """<!doctype html>
     }
 
     let currentDraft = null;
+    let activeMode = "prompt";
     let compareMode = false;
     let currentOriginalB64 = "";
     let currentCadSvg = "";
@@ -1173,11 +1236,24 @@ _STUDIO_HTML = """<!doctype html>
 
     function switchMode(mode) {
       const isSketch = mode === "sketch";
+      activeMode = isSketch ? "sketch" : "prompt";
       document.getElementById("modePromptBtn").classList.toggle("active", !isSketch);
       document.getElementById("modeSketchBtn").classList.toggle("active", isSketch);
       document.getElementById("promptDock").style.display = isSketch ? "none" : "flex";
       document.getElementById("sketchDock").style.display = isSketch ? "flex" : "none";
       setCompareMode(isSketch);
+    }
+
+    function onOuterDimsToggle(checked) {
+      const val = !!checked;
+      document.getElementById("showOuterDims").checked = val;
+      const sk = document.getElementById("sketchShowOuterDims");
+      if (sk) sk.checked = val;
+      if (activeMode === "sketch" && currentDraft && currentCadSvg) {
+        generateFromSketch();
+      } else if (activeMode === "prompt" && currentCadSvg) {
+        generatePlan();
+      }
     }
 
     document.getElementById("sketchFile").addEventListener("change", async e => {
@@ -1199,7 +1275,13 @@ _STUDIO_HTML = """<!doctype html>
 
     function renderDraftRooms() {
       const list = document.getElementById("draftRoomsList");
-      if (!currentDraft) { list.innerHTML = ""; return; }
+      const countEl = document.getElementById("draftRoomsCountChip");
+      if (!currentDraft) {
+        list.innerHTML = "";
+        if (countEl) countEl.textContent = "0 Rooms";
+        return;
+      }
+      if (countEl) countEl.textContent = `${currentDraft.rooms.length} Room${currentDraft.rooms.length === 1 ? "" : "s"}`;
       list.innerHTML = currentDraft.rooms.map((r, idx) => `
         <div class="draft-row">
           <select onchange="currentDraft.rooms[${idx}].type = this.value; currentDraft.rooms[${idx}].label = this.value.toUpperCase().replace('_',' ');">
@@ -1255,13 +1337,17 @@ _STUDIO_HTML = """<!doctype html>
         document.getElementById("draftPlotInput").value = currentDraft.plot_text;
         const detFront = currentDraft.front_edge || currentDraft.front_edge_detected || "bottom";
         document.getElementById("draftFrontSel").value = detFront;
-        const img = document.getElementById("sketchOverlayImg");
+        const shapeNames = {
+          orthogonal_polygon: "Irregular",
+          non_orthogonal: "Slanted",
+          rectangle: "Rectangle",
+        };
+        document.getElementById("draftShapeChip").textContent =
+          "Shape: " + (shapeNames[currentDraft.plot_shape_kind] || "Rectangle");
+        document.getElementById("draftFrontChip").textContent = "Front: " + detFront.toUpperCase();
         const cmpOv = document.getElementById("cmpOverlayImg");
         if (data.overlay_png_base64) {
           const ovSrc = "data:image/png;base64," + data.overlay_png_base64;
-          img.src = ovSrc;
-          img.style.display = "block";
-          document.getElementById("sketchOverlayHint").style.display = "block";
           cmpOv.src = ovSrc;
           cmpOv.style.display = "block";
           document.getElementById("cmpOverlayEmpty").style.display = "none";
@@ -1331,10 +1417,6 @@ _STUDIO_HTML = """<!doctype html>
       if (!currentCadSvg) return;
       const svgUrl = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(currentCadSvg);
       openImageLightbox(svgUrl);
-    }
-
-    function openSketchLightbox() {
-      openImageLightbox(document.getElementById("sketchOverlayImg").src);
     }
 
     function closeSketchLightbox() {

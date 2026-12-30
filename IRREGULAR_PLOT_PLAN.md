@@ -109,7 +109,7 @@ Handwritten Photo (Front on Left / Top / Right / Bottom)
    - Decompose `cutout_mask` into clean maximal axis-aligned rectangles (`exclusion_rects_norm`), discarding slivers `< min_cutout_area_ratio`.
    - Classify `plot_shape_kind`:
      - `"rectangle"` if `len(exclusion_rects_norm) == 0` and all edges orthogonal
-     - `"orthogonal_irregular"` if `len(exclusion_rects_norm) >= 1` and all edges orthogonal
+     - `"orthogonal_polygon"` if `len(exclusion_rects_norm) >= 1` and all edges orthogonal
      - `"non_orthogonal"` if any edge deviates `> 8°` from `0°/90°` (emit clear warning in Phase A until Phase B is enabled).
 4. **Raw-Centroid Watershed & Stub Extension (`_segment_rooms_from_walls`)**:
    - Before connected components, lightly extend short dangling wall endpoints (`HoughLinesP` segments near internal gaps) within `<= 25px` if aligned with a perpendicular wall.
