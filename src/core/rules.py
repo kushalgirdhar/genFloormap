@@ -180,15 +180,30 @@ class RoomCatalog:
         except ValueError:
             pass
 
+        # Strip harmless trailing room index ("bedroom 1" -> "bedroom"), then block numeric/symbol noise
+        cleaned_no_idx = re.sub(r"\s+[1-6]$", "", cleaned).strip()
+        if cleaned_no_idx != cleaned and len(re.sub(r"[^a-z]", "", cleaned_no_idx)) >= 4:
+            try:
+                rtype, label = self.resolve_room_alias(cleaned_no_idx)
+                return rtype, label, 96.0
+            except ValueError:
+                pass
+            cleaned = cleaned_no_idx
+
         base_cutoff = float(score_cutoff if score_cutoff is not None else self.sketch_config.fuzzy_alias_cutoff)
         cutoff = min(base_cutoff, 72.0) if len(cleaned) >= 5 else base_cutoff
         alias_strings = [rule.alias for rule in self.aliases]
         compact_map = {re.sub(r"[.\s]+", "", rule.alias): rule for rule in self.aliases}
         compact_query = re.sub(r"[.\s]+", "", cleaned)
+        alpha_only = re.sub(r"[^a-z]", "", cleaned)
 
-        # Reject fuzzy matching on <3 char fragments (e.g. "he", "SH") or generic standalone nouns ("room")
-        if len(compact_query) < 3 or compact_query in {"room", "rooms"}:
+        # Reject fuzzy matching on <3 char fragments, generic standalone nouns ("room"), or numeric noise
+        if len(compact_query) < 3 or len(alpha_only) < 3 or compact_query in {"room", "rooms"}:
             raise ValueError(f"OCR token {raw_name!r} too short or too ambiguous for fuzzy matching.")
+
+        has_digits = any(c.isdigit() for c in cleaned)
+        if has_digits and len(alpha_only) < 5:
+            raise ValueError(f"OCR token {raw_name!r} contains numeric noise for short room alias.")
 
         best_alias: str | None = None
         best_score = 0.0
@@ -198,13 +213,19 @@ class RoomCatalog:
 
             def _len_ok(q: str, a: str) -> bool:
                 cq, ca = re.sub(r"[.\s]+", "", q), re.sub(r"[.\s]+", "", a)
+                if has_digits and len(ca) <= 5:
+                    return False
                 return min(len(cq), len(ca)) >= 0.6 * max(len(cq), len(ca))
 
             eligible = [a for a in alias_strings if _len_ok(cleaned, a)]
             if eligible:
                 match = process.extractOne(cleaned, eligible, scorer=fuzz.WRatio, score_cutoff=cutoff)
                 if match is not None:
-                    best_alias, best_score = str(match[0]), float(match[1])
+                    cand_a, cand_s = str(match[0]), float(match[1])
+                    ca_cmp = re.sub(r"[.\s]+", "", cand_a)
+                    min_char_ratio = 82.0 if (len(compact_query) <= 4 and len(ca_cmp) >= 6) else (72.0 if len(ca_cmp) <= 4 else 62.0)
+                    if fuzz.ratio(compact_query, ca_cmp) >= min_char_ratio:
+                        best_alias, best_score = cand_a, cand_s
 
             eligible_compact = [k for k in compact_map if _len_ok(compact_query, k)]
             if eligible_compact:
@@ -212,8 +233,11 @@ class RoomCatalog:
                     compact_query, eligible_compact, scorer=fuzz.WRatio, score_cutoff=cutoff
                 )
                 if compact_match is not None and float(compact_match[1]) > best_score:
-                    best_alias = compact_map[str(compact_match[0])].alias
-                    best_score = float(compact_match[1])
+                    cand_k, cand_s = str(compact_match[0]), float(compact_match[1])
+                    min_char_ratio = 82.0 if (len(compact_query) <= 4 and len(cand_k) >= 6) else (72.0 if len(cand_k) <= 4 else 62.0)
+                    if fuzz.ratio(compact_query, cand_k) >= min_char_ratio:
+                        best_alias = compact_map[cand_k].alias
+                        best_score = cand_s
         except ImportError:
             matches = difflib.get_close_matches(cleaned, alias_strings, n=1, cutoff=cutoff / 100.0)
             if matches:
@@ -1474,10 +1498,8 @@ def infer_front_edge_from_perimeter(
                 continue
             if rtype in entrance_types:
                 scores[side] += 120.0 * (0.4 + span)
-            elif rtype in gate_hosts:
+            elif rtype in gate_hosts and not is_fb:
                 scores[side] += 25.0 * (0.4 + span)
-                if is_fb and span >= 0.55:
-                    scores[side] += 55.0
                 if hub_count >= 2:
                     scores[side] += 20.0
             elif rtype in avoid_front:
@@ -1525,6 +1547,7 @@ def build_spec_from_sketch_draft(
     plot_override: str | None = None,
     open_sides_override: list[PlotSide | str] | None = None,
     front_edge_override: Literal["auto", "top", "bottom", "left", "right"] | None = "auto",
+    plot_shape_override: Literal["auto", "rectangle", "orthogonal_polygon", "non_orthogonal"] | None = None,
     title: str | None = None,
     floor: str = "ground floor",
     spec_id: str = "sketch_plan",
@@ -1538,7 +1561,7 @@ def build_spec_from_sketch_draft(
     )
     if front_edge_override in ("top", "bottom", "left", "right"):
         effective_front_edge = front_edge_override  # type: ignore[assignment]
-    elif front_edge_override in ("auto", None):
+    elif front_edge_override in ("auto", None) and draft.front_edge_source != "ocr_label":
         inferred = _infer_porch_rotation_edge(draft, catalog=active_catalog)
         if inferred is not None:
             effective_front_edge = inferred
@@ -1569,8 +1592,23 @@ def build_spec_from_sketch_draft(
         if ex2 > ex1 and ey2 > ey1:
             exclusion_rects_units.append((ex1, ey1, ex2, ey2))
 
-    if draft.plot_shape_kind == "non_orthogonal" and not exclusion_rects_units:
-        shape_kind: Literal["rectangle", "orthogonal_polygon", "non_orthogonal"] = "non_orthogonal"
+    req_shape = plot_shape_override if plot_shape_override in ("rectangle", "orthogonal_polygon", "non_orthogonal") else None
+    if req_shape == "rectangle":
+        shape_kind: Literal["rectangle", "orthogonal_polygon", "non_orthogonal"] = "rectangle"
+        plot_polygon_units = None
+        exclusion_rects_units = []
+    elif req_shape == "non_orthogonal":
+        shape_kind = "non_orthogonal"
+        exclusion_rects_units = []
+        if not plot_polygon_units:
+            plot_polygon_units = [(0, 0), (plot_w, 0), (plot_w, plot_l), (0, plot_l)]
+    elif req_shape == "orthogonal_polygon":
+        if exclusion_rects_units and plot_polygon_units:
+            shape_kind = "orthogonal_polygon"
+        else:
+            shape_kind = "orthogonal_polygon" if exclusion_rects_units else "rectangle"
+    elif draft.plot_shape_kind == "non_orthogonal" and not exclusion_rects_units:
+        shape_kind = "non_orthogonal"
     else:
         shape_kind = "orthogonal_polygon" if exclusion_rects_units else "rectangle"
         if shape_kind == "rectangle":

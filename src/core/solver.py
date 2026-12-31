@@ -2094,8 +2094,8 @@ class SketchRectifierSolver:
             snapped = int(round(val / snap) * snap)
             return max(lo, min(hi, snapped))
 
-        # Cluster nearly-collinear normalized edges (<= 3% plot span) to prevent tiny corner slivers
-        def _align_coords(vals: list[float], tol: float = 0.03) -> dict[float, float]:
+        # Cluster nearly-collinear normalized edges (<= 4.5% plot span) to prevent tiny corner slivers/pockets
+        def _align_coords(vals: list[float], tol: float = 0.045) -> dict[float, float]:
             if not vals:
                 return {}
             sorted_v = sorted(set(vals))

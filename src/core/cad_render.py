@@ -109,50 +109,85 @@ def _room_span_on_edge_u(
     return (s, e) if e - s > 2.0 else None
 
 
+def _front_gate_room_anchor_and_span(
+    room: SolvedRoom,
+    layout: SolvedLayout,
+) -> tuple[int, int, int, int | None, bool] | None:
+    """Return (span_s, span_e, wall_outer_anchor_u, cavity_depth_u, is_outer_flush) along front_edge."""
+    ext_t = layout.external_wall_thickness
+    fe = layout.front_edge
+    plot_w = layout.plot_width
+    plot_l = layout.plot_length
+    best: tuple[int, int, int, int | None, bool] | None = None
+
+    def _consider(span: tuple[int, int], anchor_u: int, cav_u: int | None, is_flush: bool) -> None:
+        nonlocal best
+        if span[1] <= span[0]:
+            return
+        if best is None:
+            best = (span[0], span[1], anchor_u, cav_u, is_flush)
+            return
+        # Prefer flush outer front edge over recessed, else wider front span
+        if (is_flush and not best[4]) or (is_flush == best[4] and (span[1] - span[0]) > (best[1] - best[0])):
+            best = (span[0], span[1], anchor_u, cav_u, is_flush)
+
+    for rc in room.all_rects:
+        if fe == "bottom" and rc.y2 >= plot_l - ext_t:
+            _consider((rc.x, rc.x2), plot_l, None, True)
+        elif fe == "top" and rc.y <= ext_t:
+            _consider((rc.x, rc.x2), 0, None, True)
+        elif fe == "left" and rc.x <= ext_t:
+            _consider((rc.y, rc.y2), 0, None, True)
+        elif fe == "right" and rc.x2 >= plot_w - ext_t:
+            _consider((rc.y, rc.y2), plot_w, None, True)
+
+        # Also detect rooms flush against an open-front orthogonal exclusion_rect setback
+        for ex1, ey1, ex2, ey2 in (layout.exclusion_rects or ()):
+            if fe == "left" and ex1 <= ext_t and abs(rc.x - (ex2 + ext_t)) <= ext_t:
+                lo, hi = max(rc.y, ey1), min(rc.y2, ey2)
+                if hi > lo:
+                    _consider((lo, hi), ex2, max(0, ex2 - ex1), False)
+            elif fe == "right" and ex2 >= plot_w - ext_t and abs(rc.x2 - (ex1 - ext_t)) <= ext_t:
+                lo, hi = max(rc.y, ey1), min(rc.y2, ey2)
+                if hi > lo:
+                    _consider((lo, hi), ex1, max(0, ex2 - ex1), False)
+            elif fe == "top" and ey1 <= ext_t and abs(rc.y - (ey2 + ext_t)) <= ext_t:
+                lo, hi = max(rc.x, ex1), min(rc.x2, ex2)
+                if hi > lo:
+                    _consider((lo, hi), ey2, max(0, ey2 - ey1), False)
+            elif fe == "bottom" and ey2 >= plot_l - ext_t and abs(rc.y2 - (ey1 - ext_t)) <= ext_t:
+                lo, hi = max(rc.x, ex1), min(rc.x2, ex2)
+                if hi > lo:
+                    _consider((lo, hi), ey1, max(0, ey2 - ey1), False)
+
+    return best
+
+
 def _front_gate_room_span(
     room: SolvedRoom,
     layout: SolvedLayout,
 ) -> tuple[int, int] | None:
     """Return widening [start, end] units of `room` along `layout.front_edge`, or None."""
-    ext_t = layout.external_wall_thickness
-    fe = layout.front_edge
-    best: tuple[int, int] | None = None
-    for rc in room.all_rects:
-        if fe == "bottom" and rc.y2 >= layout.plot_length - ext_t:
-            span = (rc.x, rc.x2)
-        elif fe == "top" and rc.y <= ext_t:
-            span = (rc.x, rc.x2)
-        elif fe == "left" and rc.x <= ext_t:
-            span = (rc.y, rc.y2)
-        elif fe == "right" and rc.x2 >= layout.plot_width - ext_t:
-            span = (rc.y, rc.y2)
-        else:
-            continue
-        if best is None or (span[1] - span[0]) > (best[1] - best[0]):
-            best = span
-    return best
+    res = _front_gate_room_anchor_and_span(room, layout)
+    return (res[0], res[1]) if res is not None else None
 
 
-def select_main_gate_span_units(
+def select_main_gate_placement_units(
     layout: SolvedLayout,
     st: StyleConfig,
-) -> tuple[SolvedRoom, int, int, int, int] | None:
-    """Resolve front Main Gate host room and (gs_u, ge_u, gate_w_u, pillar_u) along front_edge.
-
-    Only rooms matching `st.main_gate_room_priority` (e.g. porch -> lobby -> living_room)
-    on `layout.front_edge` may host the Main Gate; private/service rooms are never selected.
-    """
+) -> tuple[SolvedRoom, int, int, int, int, int, int | None] | None:
+    """Resolve front Main Gate host room, span, wall anchor, and recessed cavity depth in units."""
     if not st.show_main_gate or not layout.rooms:
         return None
     if layout.open_sides and PlotSide.FRONT not in set(layout.open_sides):
         return None
 
-    span_by_room: dict[str, tuple[int, int]] = {}
+    info_by_room: dict[str, tuple[int, int, int, int | None, bool]] = {}
     front_rooms: list[SolvedRoom] = []
     for r in layout.rooms:
-        sp = _front_gate_room_span(r, layout)
-        if sp is not None and sp[1] > sp[0]:
-            span_by_room[r.id] = sp
+        sp = _front_gate_room_anchor_and_span(r, layout)
+        if sp is not None:
+            info_by_room[r.id] = sp
             front_rooms.append(r)
     if not front_rooms:
         return None
@@ -161,12 +196,15 @@ def select_main_gate_span_units(
     for rtype in st.main_gate_room_priority:
         cand = [r for r in front_rooms if r.type == rtype]
         if cand:
-            gate_room = max(cand, key=lambda r: span_by_room[r.id][1] - span_by_room[r.id][0])
+            gate_room = max(
+                cand,
+                key=lambda r: (1 if info_by_room[r.id][4] else 0, info_by_room[r.id][1] - info_by_room[r.id][0]),
+            )
             break
     if gate_room is None:
         return None
 
-    span_s, span_e = span_by_room[gate_room.id]
+    span_s, span_e, anchor_u, cavity_u, _ = info_by_room[gate_room.id]
     room_span_u = span_e - span_s
     pillar_u = min(
         int(round(st.main_gate_pillar_inches * UNITS_PER_INCH)),
@@ -188,6 +226,18 @@ def select_main_gate_span_units(
         mid_u = (span_s + span_e) // 2
     gs_u = mid_u - gate_w_u // 2
     ge_u = gs_u + gate_w_u
+    return gate_room, gs_u, ge_u, gate_w_u, pillar_u, anchor_u, cavity_u
+
+
+def select_main_gate_span_units(
+    layout: SolvedLayout,
+    st: StyleConfig,
+) -> tuple[SolvedRoom, int, int, int, int] | None:
+    """Resolve front Main Gate host room and (gs_u, ge_u, gate_w_u, pillar_u) along front_edge."""
+    res = select_main_gate_placement_units(layout, st)
+    if res is None:
+        return None
+    gate_room, gs_u, ge_u, gate_w_u, pillar_u, _, _ = res
     return gate_room, gs_u, ge_u, gate_w_u, pillar_u
 
 
@@ -537,20 +587,20 @@ class GeometryBuilder:
                         LineString([c1, c2]).buffer(units_to_inches(ext_t_u) / 2.0 + 0.75, cap_style=2, join_style=2)
                     )
             else:
-                gate_info = select_main_gate_span_units(layout_copy, self.rules_engine.catalog.style)
+                gate_info = select_main_gate_placement_units(layout_copy, self.rules_engine.catalog.style)
                 if gate_info is not None:
-                    gate_room, gx1_u, gx2_u, _, _ = gate_info
+                    gate_room, gx1_u, gx2_u, _, _, anchor_u, _ = gate_info
                     if gate_room.type not in front_open_types:
                         ext_t_u = layout_copy.external_wall_thickness
                         fe = layout_copy.front_edge
                         if fe == "bottom":
-                            opening_cuts.append(box(units_to_inches(gx1_u), units_to_inches(layout_copy.plot_length - ext_t_u), units_to_inches(gx2_u), units_to_inches(layout_copy.plot_length)))
+                            opening_cuts.append(box(units_to_inches(gx1_u), units_to_inches(anchor_u - ext_t_u), units_to_inches(gx2_u), units_to_inches(anchor_u)))
                         elif fe == "top":
-                            opening_cuts.append(box(units_to_inches(gx1_u), 0.0, units_to_inches(gx2_u), units_to_inches(ext_t_u)))
+                            opening_cuts.append(box(units_to_inches(gx1_u), units_to_inches(anchor_u), units_to_inches(gx2_u), units_to_inches(anchor_u + ext_t_u)))
                         elif fe == "left":
-                            opening_cuts.append(box(0.0, units_to_inches(gx1_u), units_to_inches(ext_t_u), units_to_inches(gx2_u)))
+                            opening_cuts.append(box(units_to_inches(anchor_u), units_to_inches(gx1_u), units_to_inches(anchor_u + ext_t_u), units_to_inches(gx2_u)))
                         else:
-                            opening_cuts.append(box(units_to_inches(layout_copy.plot_width - ext_t_u), units_to_inches(gx1_u), units_to_inches(layout_copy.plot_width), units_to_inches(gx2_u)))
+                            opening_cuts.append(box(units_to_inches(anchor_u - ext_t_u), units_to_inches(gx1_u), units_to_inches(anchor_u), units_to_inches(gx2_u)))
             if opening_cuts:
                 merged_walls = merged_walls.difference(unary_union(opening_cuts))
 
@@ -1330,9 +1380,13 @@ class GeometryBuilder:
                 else min(desired_w, ocfg.service_door_width)
             )
             if avail < min_door:
-                if rel.mandatory:
-                    unplaced.append((ra.id, rb.id))
-                continue
+                if avail >= 48:
+                    # Allow compact 2'-0"+ doorway on narrow 15ft plots instead of failing
+                    min_door = avail
+                else:
+                    if rel.mandatory:
+                        unplaced.append((ra.id, rb.id))
+                    continue
             door_w = max(min_door, min(desired_w, avail - 2 * margin))
             if door_w > avail:
                 door_w = avail
@@ -2342,7 +2396,7 @@ def build_room_labels(
         # Nudge room labels in compact rooms clear of intruding inward door swings and O.T.S. window tags
         clear_w_in = w_in
         clear_h_in = h_in
-        if (doors or windows) and (w_in < 110.0 or h_in < 90.0):
+        if (doors or windows) and (w_in < 110.0 or h_in < 90.0 or (r.type == RoomType.PORCH and (w_in < 140.0 or h_in < 120.0))):
             clear_x1, clear_x2 = rx1 + 4.0, rx2 - 4.0
             clear_y1, clear_y2 = ry1 + 4.0, ry2 - 4.0
             for d in (doors or ()):
@@ -2380,10 +2434,18 @@ def build_room_labels(
                     else:
                         clear_y2 = min(clear_y2, sy1 - 2.0)
             for win in (windows or ()):
-                if win.room_id != r.id or win.exterior_or_ots == "exterior":
-                    continue
-                other_r = room_map.get(win.exterior_or_ots)
-                if other_r is None or other_r.type != RoomType.OTS:
+                if win.room_id == r.id:
+                    if win.exterior_or_ots == "exterior":
+                        continue
+                    other_r = room_map.get(win.exterior_or_ots)
+                    if other_r is None or other_r.type != RoomType.OTS:
+                        continue
+                elif r.type == RoomType.PORCH and win.exterior_or_ots in {r.id, "exterior"}:
+                    wx1_chk, wy1_chk = units_to_inches(win.x1), units_to_inches(win.y1)
+                    wx2_chk, wy2_chk = units_to_inches(win.x2), units_to_inches(win.y2)
+                    if wx2_chk < rx1 - 12.0 or wx1_chk > rx2 + 12.0 or wy2_chk < ry1 - 12.0 or wy1_chk > ry2 + 12.0:
+                        continue
+                else:
                     continue
                 wx1, wy1 = units_to_inches(win.x1), units_to_inches(win.y1)
                 wx2, wy2 = units_to_inches(win.x2), units_to_inches(win.y2)
@@ -2472,7 +2534,44 @@ def build_room_labels(
                 font_sz *= sc_fit
                 dim_sz *= sc_fit
 
-        if len(lines) == 1:
+        rotate_deg = 0.0
+        est_tw = max(title_len * font_sz * 0.62, (dim_len * dim_sz * 0.58 if len(lines) > 1 else 0.0))
+        if rpoly_in is None:
+            pad_in = 14.0 if clear_w_in > 40.0 else 5.0
+            max_h_width = max(12.0, clear_w_in - pad_in)
+            if est_tw > max_h_width:
+                if clear_h_in > clear_w_in * 1.55:
+                    # Auto-rotate narrow vertical room labels -90° so text never crosses vertical walls
+                    rotate_deg = -90.0
+                    v_avail_w = max(16.0, clear_h_in * 0.85)
+                    v_height_cap = max(3.8, clear_w_in * 0.28)
+                    font_sz = min(
+                        st.base_font_max,
+                        max(st.base_font_min * 0.85, v_avail_w / max(1, title_len * 0.58)),
+                        v_height_cap,
+                    )
+                    dim_sz = min(
+                        font_sz * 0.95,
+                        max(st.base_font_min * 0.75, v_avail_w / max(1, dim_len * 0.56)),
+                        v_height_cap * 0.95,
+                    )
+                    v_tw = max(title_len * font_sz * 0.62, (dim_len * dim_sz * 0.58 if len(lines) > 1 else 0.0))
+                    if v_tw > max(12.0, clear_h_in - 5.0):
+                        v_sc = max(0.55, (clear_h_in - 5.0) / max(1.0, v_tw))
+                        font_sz *= v_sc
+                        dim_sz *= v_sc
+                else:
+                    h_sc = max(0.55, max_h_width / max(1.0, est_tw))
+                    font_sz *= h_sc
+                    dim_sz *= h_sc
+
+        if rotate_deg != 0.0:
+            if len(lines) == 1:
+                out.append(TextPrimitive(cx, cy, lines[0], font_size=font_sz, fill=st.label_color, rotate_deg=rotate_deg, layer="LABELS"))
+            else:
+                out.append(TextPrimitive(cx + font_sz * 0.55, cy, lines[0], font_size=font_sz, fill=st.label_color, rotate_deg=rotate_deg, layer="LABELS"))
+                out.append(TextPrimitive(cx - dim_sz * 0.65, cy, lines[1], font_size=dim_sz, fill=st.label_color, rotate_deg=rotate_deg, layer="LABELS"))
+        elif len(lines) == 1:
             out.append(TextPrimitive(cx, cy + font_sz * 0.35, lines[0], font_size=font_sz, fill=st.label_color, layer="LABELS"))
         else:
             out.append(TextPrimitive(cx, cy - font_sz * 0.25, lines[0], font_size=font_sz, fill=st.label_color, layer="LABELS"))
@@ -2545,19 +2644,14 @@ def build_extra_cad_symbols(
 def _select_main_gate_geometry(
     geom: GeometryModel,
     st: StyleConfig,
-) -> tuple[SolvedRoom, float, float, float, float, float, float] | None:
-    """Resolve front Main Gate room and (gs, ge, anchor, gate_w, leaf_len, pillar) in inches."""
-    gate_units = select_main_gate_span_units(geom.layout, st)
+) -> tuple[SolvedRoom, float, float, float, float, float, float, float | None] | None:
+    """Resolve front Main Gate room and (gs, ge, anchor, gate_w, leaf_len, pillar, cavity_d) in inches."""
+    gate_units = select_main_gate_placement_units(geom.layout, st)
     if gate_units is None:
         return None
-    gate_room, gs_u, ge_u, gate_w_u, pillar_u = gate_units
-    fe = geom.layout.front_edge
-    if fe == "bottom":
-        anchor = units_to_inches(geom.layout.plot_length)
-    elif fe in ("top", "left"):
-        anchor = 0.0
-    else:
-        anchor = units_to_inches(geom.layout.plot_width)
+    gate_room, gs_u, ge_u, gate_w_u, pillar_u, anchor_u, cavity_u = gate_units
+    anchor = units_to_inches(anchor_u)
+    cavity_in = units_to_inches(cavity_u) if cavity_u is not None else None
     gate_w = units_to_inches(gate_w_u)
     return (
         gate_room,
@@ -2567,6 +2661,7 @@ def _select_main_gate_geometry(
         gate_w,
         gate_w / 2.0,
         units_to_inches(pillar_u),
+        cavity_in,
     )
 
 
@@ -2659,7 +2754,12 @@ def _add_main_gate_and_ramp(
     if gate_geom is None:
         return 0.0
 
-    gate_room, gs, ge, anchor, gate_w, leaf_len, pillar = gate_geom
+    gate_room, gs, ge, anchor, gate_w, leaf_len, pillar, cavity_in = gate_geom
+    effective_ramp_d = (
+        min(st.main_gate_ramp_depth_inches, max(10.0, cavity_in - 16.0))
+        if cavity_in is not None
+        else st.main_gate_ramp_depth_inches
+    )
     fe = geom.layout.front_edge
     mid_pos = (gs + ge) / 2.0
 
@@ -2716,8 +2816,8 @@ def _add_main_gate_and_ramp(
         )
 
         ramp_d = 0.0
-        if st.show_main_gate_ramp and st.main_gate_ramp_depth_inches > 0:
-            ramp_d = st.main_gate_ramp_depth_inches
+        if st.show_main_gate_ramp and effective_ramp_d > 0:
+            ramp_d = effective_ramp_d
             ry_end = gy + outward_sign * ramp_d
             out.append(LinePrimitive(gs, gy, gs, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
             out.append(LinePrimitive(ge, gy, ge, ry_end, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
@@ -2755,6 +2855,13 @@ def _add_main_gate_and_ramp(
 
         gate_font = min(9.5, max(6.5, gate_w * 0.08))
         label_y = gy + outward_sign * (ramp_d + 13.0)
+        if cavity_in is not None:
+            ext_t_in = units_to_inches(geom.layout.external_wall_thickness)
+            plot_l_in = units_to_inches(geom.layout.plot_length)
+            if fe == "top" and -ext_t_in <= label_y <= ext_t_in + 6.0:
+                label_y = -13.0
+            elif fe == "bottom" and (plot_l_in - ext_t_in - 6.0) <= label_y <= (plot_l_in + ext_t_in):
+                label_y = plot_l_in + 13.0
         out.append(TextPrimitive(mid_pos, label_y, st.main_gate_label, font_size=gate_font, fill=st.label_color, bold=True, layer="LABELS"))
         return (ramp_d + st.footer_gate_clearance_inches) if fe == "bottom" else 0.0
 
@@ -2811,8 +2918,8 @@ def _add_main_gate_and_ramp(
     )
 
     ramp_d = 0.0
-    if st.show_main_gate_ramp and st.main_gate_ramp_depth_inches > 0:
-        ramp_d = st.main_gate_ramp_depth_inches
+    if st.show_main_gate_ramp and effective_ramp_d > 0:
+        ramp_d = effective_ramp_d
         rx_end = gx + outward_sign * ramp_d
         out.append(LinePrimitive(gx, gs, rx_end, gs, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
         out.append(LinePrimitive(gx, ge, rx_end, ge, stroke=st.main_gate_color, stroke_width=0.9, layer="EXTRAS"))
@@ -2850,6 +2957,13 @@ def _add_main_gate_and_ramp(
 
     gate_font = min(9.5, max(6.5, gate_w * 0.08))
     label_x = gx + outward_sign * (ramp_d + 13.0)
+    if cavity_in is not None:
+        ext_t_in = units_to_inches(geom.layout.external_wall_thickness)
+        plot_w_in = units_to_inches(geom.layout.plot_width)
+        if fe == "left" and -ext_t_in <= label_x <= ext_t_in + 6.0:
+            label_x = -13.0
+        elif fe == "right" and (plot_w_in - ext_t_in - 6.0) <= label_x <= (plot_w_in + ext_t_in):
+            label_x = plot_w_in + 13.0
     out.append(
         TextPrimitive(
             label_x,

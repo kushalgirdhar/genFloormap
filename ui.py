@@ -233,6 +233,9 @@ def generate_studio_from_sketch(payload: dict[str, Any]) -> tuple[int, dict[str,
     front_edge_ovr = str(payload.get("front_edge_override", "auto")).strip().lower()
     if front_edge_ovr not in ("auto", "top", "bottom", "left", "right"):
         front_edge_ovr = "auto"
+    shape_ovr = str(payload.get("plot_shape_override", "auto")).strip().lower()
+    if shape_ovr not in ("auto", "rectangle", "orthogonal_polygon", "non_orthogonal"):
+        shape_ovr = "auto"
 
     try:
         draft = SketchDraft(**raw_draft)
@@ -243,6 +246,7 @@ def generate_studio_from_sketch(payload: dict[str, Any]) -> tuple[int, dict[str,
         lambda catalog: build_spec_from_sketch_draft(
             draft,
             front_edge_override=front_edge_ovr,  # type: ignore[arg-type]
+            plot_shape_override=shape_ovr,  # type: ignore[arg-type]
             title=title,
             catalog=catalog,
         ),
@@ -605,7 +609,7 @@ _STUDIO_HTML = """<!doctype html>
     }
     .draft-row {
       display: grid;
-      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr) 28px;
+      grid-template-columns: 30px minmax(0, 1.1fr) minmax(0, 0.95fr) 28px;
       gap: 6px;
       align-items: center;
       font-size: 11.5px;
@@ -614,6 +618,52 @@ _STUDIO_HTML = """<!doctype html>
       border-radius: 8px;
       padding: 5px;
     }
+    .draft-row.is-fallback {
+      border-color: rgba(245, 158, 11, 0.75);
+      background: rgba(120, 53, 15, 0.25);
+    }
+    .draft-num-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 24px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .draft-row.is-fallback .draft-num-badge {
+      background: rgba(245, 158, 11, 0.2);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.45);
+    }
+    .draft-warn-chip {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(120, 53, 15, 0.35);
+      color: #fcd34d;
+      border: 1px solid rgba(245, 158, 11, 0.5);
+    }
+    .draft-warn-chip button {
+      background: rgba(245, 158, 11, 0.22);
+      color: #fef3c7;
+      border: 1px solid rgba(245, 158, 11, 0.55);
+      border-radius: 5px;
+      padding: 3px 7px;
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .draft-warn-chip button:hover { background: rgba(245, 158, 11, 0.4); }
     .draft-row select, .draft-row input[type="text"] {
       padding: 6px 7px;
       font-size: 12px;
@@ -883,14 +933,21 @@ _STUDIO_HTML = """<!doctype html>
           <span class="meta-chip" id="draftShapeChip">Shape: Rectangle</span>
           <span class="meta-chip" id="draftFrontChip">Front: Bottom</span>
         </div>
-        <div class="dock-grid-2">
-          <div class="field-group">
-            <label for="draftPlotInput">Plot Size (W × L)</label>
-            <div style="display:flex; gap:5px; align-items:center;">
-              <input id="draftPlotInput" type="text" style="flex:1; min-width:0;" />
-              <button type="button" class="chip-btn" onclick="swapDraftPlotDims()" title="Manually swap Width and Length" style="padding:7px 8px; white-space:nowrap;">W↔L</button>
-            </div>
+        <div class="field-group">
+          <label for="draftPlotInput">Plot Size (W × L)</label>
+          <div style="display:flex; gap:5px; align-items:center;">
+            <input id="draftPlotInput" type="text" style="flex:1; min-width:0;" oninput="updateDraftAspectHint()" />
+            <button type="button" class="chip-btn" onclick="swapDraftPlotDims()" title="Manually swap Width and Length" style="padding:7px 8px; white-space:nowrap;">W↔L</button>
           </div>
+        </div>
+        <div id="draftEstChip" class="draft-warn-chip">
+          <span>! Estimated — please verify W×L</span>
+        </div>
+        <div id="draftAspectChip" class="draft-warn-chip">
+          <span id="draftAspectText">! Portrait sketch — W > L detected</span>
+          <button type="button" onclick="swapDraftPlotDims()">Swap W↔L</button>
+        </div>
+        <div class="dock-grid-2">
           <div class="field-group">
             <label for="draftFrontSel">Front Edge</label>
             <select id="draftFrontSel">
@@ -899,6 +956,15 @@ _STUDIO_HTML = """<!doctype html>
               <option value="top">Top</option>
               <option value="left">Left</option>
               <option value="right">Right</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="draftShapeSel">Shape</label>
+            <select id="draftShapeSel">
+              <option value="auto" selected>Auto-detect</option>
+              <option value="rectangle">Rectangle</option>
+              <option value="orthogonal_polygon">Irregular</option>
+              <option value="non_orthogonal">Slanted</option>
             </select>
           </div>
         </div>
@@ -1273,6 +1339,34 @@ _STUDIO_HTML = """<!doctype html>
       setCompareMode(true);
     });
 
+    function updateDraftAspectHint() {
+      const chip = document.getElementById("draftAspectChip");
+      const txt = document.getElementById("draftAspectText");
+      const origImg = document.getElementById("cmpOrigImg");
+      if (!chip || !txt || !origImg || !origImg.naturalWidth || !origImg.naturalHeight) {
+        if (chip) chip.style.display = "none";
+        return;
+      }
+      const raw = (document.getElementById("draftPlotInput").value || "").trim();
+      const m = raw.match(/^\\s*(\\d+(?:\\.\\d+)?)\\s*[xX×]\\s*(\\d+(?:\\.\\d+)?)\\s*$/);
+      if (!m) { chip.style.display = "none"; return; }
+      const pw = parseFloat(m[1]), pl = parseFloat(m[2]);
+      const iw = origImg.naturalWidth, ih = origImg.naturalHeight;
+      if (pw > pl && ih > iw * 1.15) {
+        txt.textContent = `! Portrait sketch — W > L (${raw})`;
+        chip.style.display = "flex";
+      } else if (pl > pw && iw > ih * 1.15) {
+        txt.textContent = `! Landscape sketch — L > W (${raw})`;
+        chip.style.display = "flex";
+      } else {
+        chip.style.display = "none";
+      }
+    }
+
+    function escapeHtmlAttr(str) {
+      return String(str || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    }
+
     function renderDraftRooms() {
       const list = document.getElementById("draftRoomsList");
       const countEl = document.getElementById("draftRoomsCountChip");
@@ -1282,15 +1376,19 @@ _STUDIO_HTML = """<!doctype html>
         return;
       }
       if (countEl) countEl.textContent = `${currentDraft.rooms.length} Room${currentDraft.rooms.length === 1 ? "" : "s"}`;
-      list.innerHTML = currentDraft.rooms.map((r, idx) => `
-        <div class="draft-row">
+      list.innerHTML = currentDraft.rooms.map((r, idx) => {
+        const badgeNum = r.overlay_index != null ? r.overlay_index : (idx + 1);
+        const isFallback = r.ocr_engine === "fallback";
+        return `
+        <div class="draft-row ${isFallback ? "is-fallback" : ""}">
+          <span class="draft-num-badge" title="Matches #${badgeNum} on overlay">#${badgeNum}</span>
           <select onchange="currentDraft.rooms[${idx}].type = this.value; currentDraft.rooms[${idx}].label = this.value.toUpperCase().replace('_',' ');">
             ${ROOM_TYPES_OPT.map(t => `<option value="${t}" ${r.type === t ? "selected" : ""}>${t} (${r.ocr_engine})</option>`).join("")}
           </select>
-          <input type="text" value="${r.label}" onchange="currentDraft.rooms[${idx}].label = this.value;" />
+          <input type="text" value="${escapeHtmlAttr(r.label)}" onchange="currentDraft.rooms[${idx}].label = this.value;" />
           <button onclick="currentDraft.rooms.splice(${idx}, 1); renderDraftRooms();">×</button>
-        </div>
-      `).join("");
+        </div>`;
+      }).join("");
     }
 
     async function extractSketch() {
@@ -1344,7 +1442,11 @@ _STUDIO_HTML = """<!doctype html>
         };
         document.getElementById("draftShapeChip").textContent =
           "Shape: " + (shapeNames[currentDraft.plot_shape_kind] || "Rectangle");
+        document.getElementById("draftShapeSel").value = "auto";
         document.getElementById("draftFrontChip").textContent = "Front: " + detFront.toUpperCase();
+        const estChip = document.getElementById("draftEstChip");
+        if (estChip) estChip.style.display = currentDraft.plot_text_estimated ? "flex" : "none";
+        updateDraftAspectHint();
         const cmpOv = document.getElementById("cmpOverlayImg");
         if (data.overlay_png_base64) {
           const ovSrc = "data:image/png;base64," + data.overlay_png_base64;
@@ -1369,6 +1471,7 @@ _STUDIO_HTML = """<!doctype html>
       if (m) {
         inp.value = m[2].trim() + "x" + m[1].trim();
         if (currentDraft) currentDraft.plot_text = inp.value;
+        updateDraftAspectHint();
       }
     }
 
@@ -1386,6 +1489,7 @@ _STUDIO_HTML = """<!doctype html>
           body: JSON.stringify({
             draft: currentDraft,
             front_edge_override: document.getElementById("draftFrontSel").value,
+            plot_shape_override: document.getElementById("draftShapeSel").value,
             title: document.getElementById("titleInput").value,
             show_tags: document.getElementById("showTags").checked,
             show_outer_dimensions: document.getElementById("showOuterDims").checked,

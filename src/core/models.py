@@ -523,6 +523,9 @@ class SketchConfig(BaseModel):
     l_shape_area_ratio_threshold: float = 0.78
     min_wall_contact_ratio: float = 0.12
     orthogonal_angle_snap_deg: float = 18.0
+    convexity_step_threshold: float = 0.94
+    taper_convergence_deg: float = 11.5
+    single_wall_slant_deg: float = 8.5
     min_cutout_area_ratio: float = 0.04
     bleed_suppress_enabled: bool = True
 
@@ -552,6 +555,7 @@ class SketchRoomHint(BaseModel):
     ocr_text: str = ""
     ocr_engine: Literal["paddle", "manual", "fallback"] = "manual"
     confidence: float = 1.0
+    overlay_index: int | None = None
     touches_sides: list[PlotSide] = Field(default_factory=list)
 
 
@@ -576,9 +580,11 @@ class SketchDraft(BaseModel):
     """Intermediate user-editable sketch extraction payload prior to CAD rectification."""
 
     plot_text: str = "30x50"
+    plot_text_estimated: bool = False
     open_sides: list[PlotSide] = Field(default_factory=lambda: [PlotSide.FRONT])
     front_edge_detected: Literal["top", "bottom", "left", "right"] = "bottom"
     front_edge: Literal["top", "bottom", "left", "right"] = "bottom"
+    front_edge_source: Literal["ocr_label", "inferred", "manual"] = "inferred"
     plot_shape_kind: Literal["rectangle", "orthogonal_polygon", "non_orthogonal"] = "rectangle"
     plot_polygon_norm: list[tuple[float, float]] | None = None
     exclusion_rects_norm: list[SketchNormRect] = Field(default_factory=list)
