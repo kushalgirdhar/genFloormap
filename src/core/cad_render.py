@@ -1532,7 +1532,10 @@ class GeometryBuilder:
                 and room.id in w.room_ids
                 and (
                     (w.kind == WallKind.EXTERNAL and w.exterior_side in open_set)
-                    or any(other in vent_providers for other in w.room_ids if other != room.id)
+                    or (
+                        w.kind != WallKind.EXTERNAL
+                        and any(other in vent_providers for other in w.room_ids if other != room.id)
+                    )
                 )
             ]
             if layout.plot_shape_kind == "non_orthogonal" and len(candidates) > 1:

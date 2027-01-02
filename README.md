@@ -45,13 +45,24 @@ Open `http://127.0.0.1:8050` in your browser.
 
 Provide both `--input` (plot dimensions followed by room list) and `--output` (the exact folder path or `.png` file path where the files should be saved). **No automatic `output/` folder is created** — files are saved directly at your `--output` path, and the full JSON is printed to `stdout`.
 
-### Basic CLI Usage
+### Basic CLI Usage (Text Prompt)
 ```bash
 # Save into a folder (auto-named <plot>_<timestamp>_<id>.png + .json inside /path/to/save_folder):
 python genFloormap.py --input "20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch" --output "/path/to/save_folder"
 
 # Save with an explicit filename (/path/to/save_folder/plan_20x30.png + .json):
 python genFloormap.py --input "20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch" --output "/path/to/save_folder/plan_20x30.png"
+```
+
+### Sketch Image to CAD CLI
+Pass an image path directly to `--input` (or `--sketch`):
+```bash
+# Generate CAD PNG + JSON from a handwritten sketch photo:
+python genFloormap.py --input /path/to/sketch.jpg --output /path/to/output.png
+
+# Optional overrides (plot size, front edge, shape, overlay & draft JSON):
+python genFloormap.py --input /path/to/sketch.jpg --output /path/to/save_folder \
+  --plot 40x30 --sketch-front top --plot-shape auto --save-overlay /path/to/overlay.png
 ```
 
 ### Optional Flags

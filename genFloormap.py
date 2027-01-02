@@ -46,6 +46,15 @@ _COMBINED_INPUT_RE = re.compile(
 )
 
 
+_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+def _looks_like_image_path(raw_text: str) -> bool:
+    """Return True when '--input' is an image file path (existing file or image extension)."""
+    candidate = Path(raw_text).expanduser()
+    return candidate.suffix.lower() in _IMAGE_EXTENSIONS or candidate.is_file()
+
+
 def _split_input_text(raw_input: str) -> tuple[str, str]:
     """Split a combined '--input' string into (plot_dimensions, room_names)."""
     match = _COMBINED_INPUT_RE.match(raw_input)
@@ -85,20 +94,22 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--input",
         dest="input_text",
+        nargs="+",
         default=None,
-        help="Combined plot dimensions and rooms, e.g. \"20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch\"",
+        help="Prompt string (e.g. \"20x30 2 bedrooms, kitchen...\") OR path to a sketch image (e.g. sketch.jpg)",
     )
     parser.add_argument(
         "--sketch",
         dest="sketch_path",
+        nargs="+",
         default=None,
-        help="Path to a handwritten floor-plan photo/image to convert into CAD output",
+        help="Alias for passing a handwritten floor-plan photo/image path",
     )
     parser.add_argument(
         "--plot",
         dest="plot_override",
         default=None,
-        help="Optional plot dimensions override (e.g. '30x50') when using --sketch",
+        help="Optional plot dimensions override (e.g. '30x50') when using a sketch image",
     )
     parser.add_argument(
         "--sketch-front",
@@ -108,14 +119,28 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Which edge of the sketch photo is FRONT (default: auto from FRONT label or Porch)",
     )
     parser.add_argument(
+        "--plot-shape",
+        dest="plot_shape",
+        choices=["auto", "rectangle", "orthogonal_polygon", "non_orthogonal"],
+        default="auto",
+        help="Optional plot shape override for sketch input (default: auto)",
+    )
+    parser.add_argument(
         "--save-draft",
         dest="save_draft",
         default=None,
         help="Optional path to save intermediate extracted SketchDraft JSON",
     )
     parser.add_argument(
+        "--save-overlay",
+        dest="save_overlay",
+        default=None,
+        help="Optional path to save the annotated CV+OCR detection overlay PNG",
+    )
+    parser.add_argument(
         "--output",
         dest="output_path",
+        nargs="+",
         default=None,
         help="Destination folder path (or file path like /path/plan.png) where generated image and JSON will be saved",
     )
@@ -159,19 +184,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    raw_input = (args.input_text or "").strip()
-    raw_sketch = (args.sketch_path or "").strip()
-    raw_output = (args.output_path or "").strip()
+    raw_input = " ".join(args.input_text).strip() if args.input_text else ""
+    raw_sketch = " ".join(args.sketch_path).strip() if args.sketch_path else ""
+    raw_output = " ".join(args.output_path).strip() if args.output_path else ""
+    input_was_sketch = False
+
+    if not raw_sketch and raw_input and _looks_like_image_path(raw_input):
+        raw_sketch = raw_input
+        input_was_sketch = True
 
     if (not raw_input and not raw_sketch) or not raw_output:
         return _emit_error(
             "ArgumentError",
-            "Provide (--input or --sketch) and --output, e.g.: "
+            "Provide --input (prompt or image path) and --output, e.g.: "
             "python genFloormap.py --input \"20x30 2 bedrooms, kitchen, living room, 2 toilets, store, ots, stairs, porch\" --output \"/path/to/save_folder\" "
-            "or python genFloormap.py --sketch sketch.jpg --output \"/path/to/save_folder\"",
+            "or python genFloormap.py --input sketch.jpg --output \"/path/to/output.png\"",
         )
 
     draft_info: SketchDraft | None = None
+    overlay_saved_path: Path | None = None
     try:
         catalog = RoomCatalog.from_file(args.config) if args.config else RoomCatalog.from_file()
         engine = ArchitecturalRulesEngine(catalog=catalog)
@@ -180,10 +211,10 @@ def main(argv: list[str] | None = None) -> int:
             sketch_file = Path(raw_sketch).expanduser()
             if not sketch_file.is_file():
                 raise FileNotFoundError(f"Sketch image not found: {sketch_file}")
-            plot_ovr = (args.plot_override or raw_input or "").strip() or None
+            plot_ovr = (args.plot_override or ("" if input_was_sketch else raw_input) or "").strip() or None
             open_ovr = args.open_sides if "--open-sides" in (argv or sys.argv[1:]) else None
             front_ovr = None if args.sketch_front == "auto" else args.sketch_front
-            draft_info, _overlay = extract_sketch_draft(
+            draft_info, overlay_bytes = extract_sketch_draft(
                 sketch_file,
                 catalog=catalog,
                 plot_override=plot_ovr,
@@ -194,6 +225,10 @@ def main(argv: list[str] | None = None) -> int:
                 draft_path = Path(args.save_draft).expanduser()
                 draft_path.parent.mkdir(parents=True, exist_ok=True)
                 draft_path.write_text(draft_info.model_dump_json(indent=2) + "\n", encoding="utf-8")
+            if args.save_overlay:
+                overlay_saved_path = Path(args.save_overlay).expanduser().resolve()
+                overlay_saved_path.parent.mkdir(parents=True, exist_ok=True)
+                overlay_saved_path.write_bytes(overlay_bytes)
 
             out_dir, stem = _resolve_output_target(raw_output, draft_info.plot_text, args.name)
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -202,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
                 plot_override=plot_ovr,
                 open_sides_override=open_ovr,
                 front_edge_override=args.sketch_front,  # type: ignore[arg-type]
+                plot_shape_override=args.plot_shape,  # type: ignore[arg-type]
                 title=args.title,
                 spec_id=stem,
                 catalog=catalog,
@@ -241,6 +277,8 @@ def main(argv: list[str] | None = None) -> int:
     files_map: dict[str, str] = {fmt: str(path.resolve()) for fmt, path in exported.items()}
     json_path = (out_dir / f"{stem}.json").resolve()
     files_map["json"] = str(json_path)
+    if overlay_saved_path is not None:
+        files_map["overlay"] = str(overlay_saved_path)
 
     layout = result.layout
     if layout.plot_polygon and len(layout.plot_polygon) >= 3:
