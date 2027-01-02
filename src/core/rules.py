@@ -595,6 +595,26 @@ def infer_sketch_relationships(
             return RelationshipType.OPEN_ARCH_CONNECTION
         return RelationshipType.DOOR_CONNECTION
 
+    # Q1 Option A: ensure LOBBY hubs can claim near-touching BEDROOMs (<= 0.045 corner gap)
+    # so BEDROOM connects directly to LOBBY instead of routing through DINING_ROOM/KITCHEN.
+    hints_map = spec.room_hints
+    lobby_ids = [r.id for r in spec.rooms if r.type == RoomType.LOBBY]
+    for lid in lobby_ids:
+        lh = hints_map.get(lid)
+        if lh is None:
+            continue
+        for req in spec.rooms:
+            if req.type != RoomType.BEDROOM:
+                continue
+            bh = hints_map.get(req.id)
+            if bh is None or any(nid == req.id for nid, _ in adj[lid]):
+                continue
+            h_gap = max(lh.norm_x1, bh.norm_x1) - min(lh.norm_x2, bh.norm_x2)
+            v_gap = max(lh.norm_y1, bh.norm_y1) - min(lh.norm_y2, bh.norm_y2)
+            if (h_gap <= 0.03 and v_gap <= 0.045) or (v_gap <= 0.03 and h_gap <= 0.045):
+                adj[lid].append((req.id, 0.35))
+                adj[req.id].append((lid, 0.35))
+
     # Best-parent BFS over touching rooms (hubs expand before bedrooms/service rooms)
     visited: set[str] = {entrance.id}
     queue: deque[str] = deque([entrance.id])
@@ -608,6 +628,10 @@ def infer_sketch_relationships(
         if active_catalog.get(curr.type).is_open_to_sky:
             continue
 
+        has_hub_neighbor = curr.type == RoomType.PORCH and any(
+            by_id[nid].type in {RoomType.LOBBY, RoomType.LIVING_ROOM, RoomType.DINING_ROOM}
+            for nid, _ in adj.get(curr_id, [])
+        )
         neighbors = sorted(
             adj.get(curr_id, []),
             key=lambda item: (-item[1], _parent_rank(by_id[item[0]])),
@@ -618,6 +642,14 @@ def infer_sketch_relationships(
             nbr = by_id[nbr_id]
             nbr_cfg = active_catalog.get(nbr.type)
             if nbr_cfg.is_open_to_sky:
+                continue
+            if has_hub_neighbor and nbr.type in {
+                RoomType.KITCHEN,
+                RoomType.TOILET,
+                RoomType.BEDROOM,
+                RoomType.STORE,
+                RoomType.PUJA,
+            }:
                 continue
             if nbr_cfg.requires_access:
                 _add(curr_id, nbr_id, _edge_rel(curr, nbr), mandatory=True)
@@ -944,7 +976,7 @@ class ArchitecturalRulesEngine:
                             "(for example: a porch must stay at the front entrance).",
                             [room.id],
                         )
-                if preferred_zones:
+                if preferred_zones and not (isinstance(spec, SketchPlotSpec) and spec.sketch_faithful):
                     in_any_pref = any(
                         evaluate_zone_bounds(z, axis_len, self.zone_config)[0]
                         <= axis_pos

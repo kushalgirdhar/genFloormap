@@ -438,6 +438,67 @@ def _extract_non_orthogonal_polygon(
     if len(dedup) < 3:
         return None
 
+    # Merge near-collinear edges (e.g. slight hand-drawn bow on a straight slanted wall)
+    # without collapsing real sharp corners (like 5-vertex 15x25 slanted pentagons).
+    def _poly_area(vs: list[tuple[float, float]]) -> float:
+        s = 0.0
+        n = len(vs)
+        for idx in range(n):
+            x1, y1 = vs[idx]
+            x2, y2 = vs[(idx + 1) % n]
+            s += x1 * y2 - x2 * y1
+        return abs(s) * 0.5
+
+    orig_area = max(1e-6, _poly_area(dedup))
+    merged = True
+    while merged and len(dedup) > 4:
+        merged = False
+        n = len(dedup)
+        for i in range(n):
+            p_prev = dedup[(i - 1) % n]
+            p_curr = dedup[i]
+            p_next = dedup[(i + 1) % n]
+            v1x, v1y = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
+            v2x, v2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+            l1, l2 = float(np.hypot(v1x, v1y)), float(np.hypot(v2x, v2y))
+            if l1 < 1e-4 or l2 < 1e-4:
+                continue
+            cos_t = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+            turn_deg = float(np.degrees(np.arccos(cos_t)))
+            if turn_deg < 14.0:
+                cand = dedup[:i] + dedup[i + 1 :]
+                if abs(_poly_area(cand) - orig_area) / orig_area <= 0.06:
+                    dedup = cand
+                    merged = True
+                    break
+
+    # Snap near-horizontal / near-vertical edges (<= 6.5 deg, or <= 13 deg when one end
+    # was pulled to the outer gate-tick border <= 0.02) cleanly to flat axis lines.
+    tan_snap = float(np.tan(np.radians(6.5)))
+    tan_tick_snap = float(np.tan(np.radians(13.0)))
+    n_pts = len(dedup)
+    for i in range(n_pts):
+        j = (i + 1) % n_pts
+        x1, y1 = dedup[i]
+        x2, y2 = dedup[j]
+        dx, dy = abs(x2 - x1), abs(y2 - y1)
+        tick_pulled_h = (min(y1, y2) <= 0.02 and max(y1, y2) <= 0.09) or (max(y1, y2) >= 0.98 and min(y1, y2) >= 0.91)
+        if dx > 0.08 and (dy <= dx * tan_snap or (tick_pulled_h and dy <= dx * tan_tick_snap)):
+            if tick_pulled_h and max(y1, y2) <= 0.09:
+                ay = round(max(y1, y2), 4)
+            elif tick_pulled_h and min(y1, y2) >= 0.91:
+                ay = round(min(y1, y2), 4)
+            else:
+                ay = (y1 + y2) * 0.5
+                ay = 0.0 if ay <= 0.03 else (1.0 if ay >= 0.97 else round(ay, 4))
+            dedup[i] = (x1, ay)
+            dedup[j] = (x2, ay)
+        elif dy > 0.08 and dx <= dy * tan_snap:
+            ax = (x1 + x2) * 0.5
+            ax = 0.0 if ax <= 0.03 else (1.0 if ax >= 0.97 else round(ax, 4))
+            dedup[i] = (ax, y1)
+            dedup[j] = (ax, y2)
+
     poly = Polygon(dedup)
     if not poly.is_valid:
         poly = poly.buffer(0)

@@ -2183,6 +2183,7 @@ def build_dimension_lines(
 
     top_y_l, top_y_r = 0.0, 0.0
     right_x_t, right_x_b = pw, pw
+    right_y_t, right_y_b = 0.0, pl
     if geom.layout.plot_polygon and len(geom.layout.plot_polygon) >= 3:
         pts_in = [(units_to_inches(x), units_to_inches(y)) for x, y in geom.layout.plot_polygon]
         left_ys = [py for px, py in pts_in if abs(px) <= 1.5]
@@ -2193,10 +2194,19 @@ def build_dimension_lines(
             top_y_l = min(left_ys)
         if right_ys:
             top_y_r = min(right_ys)
+        else:
+            top_half = [(px, py) for px, py in pts_in if py <= pl * 0.4 and px >= pw * 0.4]
+            if top_half:
+                tr_pt = min(top_half, key=lambda p: (p[1], -p[0]))
+                right_x_t, right_y_t = tr_pt[0], tr_pt[1]
+            bot_half = [(px, py) for px, py in pts_in if py >= pl * 0.6 and px >= pw * 0.4]
+            if bot_half:
+                br_pt = max(bot_half, key=lambda p: (p[1], p[0]))
+                right_x_b, right_y_b = br_pt[0], br_pt[1]
         if top_xs:
-            right_x_t = max(top_xs)
+            right_x_t = max(right_x_t if not right_ys else 0.0, max(top_xs))
         if bot_xs:
-            right_x_b = max(bot_xs)
+            right_x_b = max(right_x_b if not right_ys else 0.0, max(bot_xs))
 
     dy = -offset - (
         (st.main_gate_ramp_depth_inches + 26.0)
@@ -2225,11 +2235,11 @@ def build_dimension_lines(
         if (st.show_main_gate and geom.layout.front_edge == "right")
         else 0.0
     )
-    out.append(LinePrimitive(right_x_t, 0.0, dx + 6.0, 0.0, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
-    out.append(LinePrimitive(right_x_b, pl, dx + 6.0, pl, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
-    out.append(LinePrimitive(dx, 0.0, dx, pl, stroke=st.dim_color, stroke_width=0.8, layer="DIMENSIONS"))
-    out.append(LinePrimitive(dx - tick, tick, dx + tick, -tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
-    out.append(LinePrimitive(dx - tick, pl + tick, dx + tick, pl - tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
+    out.append(LinePrimitive(right_x_t, right_y_t, dx + 6.0, right_y_t, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
+    out.append(LinePrimitive(right_x_b, right_y_b, dx + 6.0, right_y_b, stroke=st.dim_color, stroke_width=0.6, layer="DIMENSIONS"))
+    out.append(LinePrimitive(dx, right_y_t, dx, right_y_b, stroke=st.dim_color, stroke_width=0.8, layer="DIMENSIONS"))
+    out.append(LinePrimitive(dx - tick, right_y_t + tick, dx + tick, right_y_t - tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
+    out.append(LinePrimitive(dx - tick, right_y_b + tick, dx + tick, right_y_b - tick, stroke=st.dim_color, stroke_width=0.9, layer="DIMENSIONS"))
     if st.show_outer_dimensions:
         out.append(
             TextPrimitive(

@@ -2123,6 +2123,52 @@ class SketchRectifierSolver:
         x_align = _align_coords(x_edges)
         y_align = _align_coords(y_edges)
 
+        # Q1 Option A: ensure LOBBY <-> BEDROOM door pairs have >= 3'-0"+ overlap in sketch targets
+        adj_boxes: dict[str, list[float]] = {
+            rid: [
+                x_align.get(h.norm_x1, h.norm_x1),
+                y_align.get(h.norm_y1, h.norm_y1),
+                x_align.get(h.norm_x2, h.norm_x2),
+                y_align.get(h.norm_y2, h.norm_y2),
+            ]
+            for rid, h in spec.room_hints.items()
+        }
+        req_types = {r.id: r.type for r in spec.rooms}
+        for rel in topology.relationships:
+            if rel.relationship != RelationshipType.DOOR_CONNECTION:
+                continue
+            ta, tb = req_types.get(rel.source), req_types.get(rel.target)
+            if {ta, tb} != {RoomType.LOBBY, RoomType.BEDROOM}:
+                continue
+            lid = rel.source if ta == RoomType.LOBBY else rel.target
+            bid = rel.target if ta == RoomType.LOBBY else rel.source
+            if lid not in adj_boxes or bid not in adj_boxes:
+                continue
+            lx1, ly1, lx2, ly2 = adj_boxes[lid]
+            bx1, by1, bx2, by2 = adj_boxes[bid]
+            if abs(ly2 - by1) <= 0.05 or abs(by2 - ly1) <= 0.05:
+                ov_x = min(lx2, bx2) - max(lx1, bx1)
+                min_ov = min(0.11, max(0.08, 84.0 / max(1, plot_w)))
+                if ov_x < min_ov and (lx2 - lx1) >= min_ov:
+                    if abs(bx2 - lx1) <= abs(bx1 - lx2):
+                        old_edge = bx2
+                        new_edge = min(lx2 - 0.02, lx1 + min_ov)
+                        if new_edge > old_edge:
+                            for oid, ob in adj_boxes.items():
+                                if abs(ob[2] - old_edge) <= 0.025 and (abs(ob[1] - by1) <= 0.05 or abs(ob[3] - by2) <= 0.05):
+                                    ob[2] = new_edge
+                                if abs(ob[0] - old_edge) <= 0.025 and (abs(ob[1] - by1) <= 0.05 or abs(ob[3] - by2) <= 0.05):
+                                    ob[0] = new_edge
+                    else:
+                        old_edge = bx1
+                        new_edge = max(lx1 + 0.02, lx2 - min_ov)
+                        if new_edge < old_edge:
+                            for oid, ob in adj_boxes.items():
+                                if abs(ob[0] - old_edge) <= 0.025 and (abs(ob[1] - by1) <= 0.05 or abs(ob[3] - by2) <= 0.05):
+                                    ob[0] = new_edge
+                                if abs(ob[2] - old_edge) <= 0.025 and (abs(ob[1] - by1) <= 0.05 or abs(ob[3] - by2) <= 0.05):
+                                    ob[2] = new_edge
+
         order_lookup: dict[tuple[str, str], set[str]] = {}
         for ord_rule in spec.spatial_orders:
             order_lookup.setdefault((ord_rule.source, ord_rule.target), set()).add(ord_rule.relation)
@@ -2210,9 +2256,7 @@ class SketchRectifierSolver:
 
                 hint = spec.room_hints.get(req.id)
                 if hint is not None:
-                    hx1 = x_align.get(hint.norm_x1, hint.norm_x1)
-                    hx2 = x_align.get(hint.norm_x2, hint.norm_x2)
-                    hy1 = y_align.get(hint.norm_y1, hint.norm_y1)
+                    hx1, hy1, hx2, hy2 = adj_boxes.get(req.id, [hint.norm_x1, hint.norm_y1, hint.norm_x2, hint.norm_y2])
                     hy2 = y_align.get(hint.norm_y2, hint.norm_y2)
                     span_x = max(1, x_max - x_min)
                     span_y = max(1, y_max - y_min)
